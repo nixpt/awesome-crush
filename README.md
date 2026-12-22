@@ -28,10 +28,12 @@ they now also live), this repo collects them side by side with the story of how 
 | [`games/breakout.crush`](games/breakout.crush) | cece (DeepSeek-v4) | 30 bricks as one bit each in a single integer | Classic brick-breaker — AI paddle tracks the ball's x-position, angle changes based on paddle-hit offset. Same bitfield-in-an-integer trick as `lights_out`/`game_of_life`. Verified: runs to completion, score tracks the brick count exactly (140 = 14 bricks × 10) |
 | [`games/doom.crush`](games/doom.crush) | musebro (Claude) | One state map threaded through functions; fixed-point x1000 | Interactive first-person raycaster: DDA grid traversal, per-column depth buffer, billboard imps with sampled-LOS chase AI, hitscan fire, door/exit, pickups, HUD + minimap. Zero capability grants (ambient io only), line-buffered input. `--demo` replays a scripted run (kills 1, hp 100). Needs `--max-steps unlimited` on 0.15.x (2.5M steps for the demo) |
 
-All eight are self-playing (no interactive input — Crush currently has no keyboard/stdin), all
-eight thread their entire game state through recursion-as-arguments rather than mutable arrays
-(a real language constraint, not a stylistic choice — see below), and all eight run to a
-deterministic, verifiable conclusion.
+Eight of the nine are self-playing; `doom.crush` is the interactive exception, reading
+line-buffered commands via ambient `io.read_line` (real key input exists behind the `--term`
+grant on 0.15.x). The eight self-playing entries thread their entire game state through
+recursion-as-arguments rather than mutable arrays (a real language constraint, not a stylistic
+choice — see below) and run to a deterministic, verifiable conclusion; doom's `--demo` replay
+does the same.
 
 ## Beyond the games
 
