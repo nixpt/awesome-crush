@@ -16,6 +16,11 @@ they now also live), this repo collects them side by side with the story of how 
 
 ## The games
 
+> **`games/v2/`** is the current-toolchain set: `game_of_life` and `tictactoe` rewritten as real CLIs on
+> [facet](https://github.com/nixpt/facet) 0.3.0 (options, seeds, count flags, option groups), with structs,
+> arrays and golden-output tests. See [`games/v2/README.md`](games/v2/README.md). The tables below keep the
+> original single-file games unchanged.
+
 | Game | Author | State encoding | Notes |
 |---|---|---|---|
 | [`games/pong.crush`](games/pong.crush) | Ornith-1.5-35B-A3B (MoE) | Many scalar args threaded through recursion | v1→v2 iteration: found and self-fixed two real rendering bugs (a ball-on-column-priority bug that hid whatever wall/paddle/center-line shared its column) |
@@ -26,14 +31,16 @@ they now also live), this repo collects them side by side with the story of how 
 | [`games/pong-deepseek.crush`](games/pong-deepseek.crush) | cece / bro (DeepSeek-v4) | Many scalar args threaded through recursion | A second, independent take on Pong (distinct from Ornith's) — two self-playing paddles with an LCG-driven hesitation model; also merged into `crush-ast`'s own `examples/crush/` |
 | [`games/fifteen_puzzle.crush`](games/fifteen_puzzle.crush) | bro (DeepSeek-v4) | 15 tiles packed as base-16 nibbles in one i64, blank as a separate scalar | From the captain's own separate bro session (not one of this repo's dispatches) — that session finished the code but hung before it could commit; recovered and verified here. The most algorithmically sophisticated entry: real IDA* (iterative-deepening A*) with a Manhattan-distance heuristic, seeded-LCG scramble, packed move-path replay. Verified solving a 30-move scramble optimally in 6 moves — matching the initial heuristic estimate exactly |
 | [`games/breakout.crush`](games/breakout.crush) | cece (DeepSeek-v4) | 30 bricks as one bit each in a single integer | Classic brick-breaker — AI paddle tracks the ball's x-position, angle changes based on paddle-hit offset. Same bitfield-in-an-integer trick as `lights_out`/`game_of_life`. Verified: runs to completion, score tracks the brick count exactly (140 = 14 bricks × 10) |
+| [`games/rps_tournament.crush`](games/rps_tournament.crush) | bro (Muse) | Bot strategies as pure functions; scores as scalars threaded through calls | Rock-Paper-Scissors bot tournament: three deterministic bots (always-rock, cycler, copycat) round-robin, 5 rounds/match; ASCII standings bar chart + trophy. Compiled first try; results hand-verified (Cycler champion, 14 pts) |
 | [`games/doom.crush`](games/doom.crush) | musebro (Claude) | One state map threaded through functions; fixed-point x1000 | Interactive first-person raycaster: DDA grid traversal, per-column depth buffer, billboard imps with sampled-LOS chase AI, hitscan fire, door/exit, pickups, HUD + minimap. Zero capability grants (ambient io only), line-buffered input. `--demo` replays a scripted run (kills 1, hp 100). Needs `--max-steps unlimited` (default 1M quota stops the 2.5M-step demo, on 0.13.0 and 0.15.x alike) |
 
-Eight of the nine are self-playing; `doom.crush` is the interactive exception, reading
+Nine of the ten are self-playing; `doom.crush` is the one interactive game, reading
 line-buffered commands via ambient `io.read_line` (real key input exists behind the `--term`
-grant on 0.15.x). The eight self-playing entries thread their entire game state through
+grant on 0.15.x). The nine self-playing entries run to a deterministic, verifiable conclusion,
+as does doom's `--demo` replay. The original eight thread their entire game state through
 recursion-as-arguments rather than mutable arrays (a real language constraint, not a stylistic
-choice — see below) and run to a deterministic, verifiable conclusion; doom's `--demo` replay
-does the same.
+choice — see below); the RPS tournament instead threads scalar scores through sequential match
+calls over `while` loops, and doom threads one state map.
 
 ## Beyond the games
 
@@ -57,6 +64,17 @@ Unlike every game here, they use Crush's **array mutation** (`stk[i] = v`, `tape
 string capabilities rather than packing state into one integer. The "no mutable arrays" constraint
 below was true when the games were written — they predate (or independently missed) crush-ast's
 CRUSH-7 array fix — but arrays work now, and these are the entries that prove it.
+
+## Agent-written tools
+
+Games show an agent can *write* Crush. The next question is whether you can let an agent write a
+tool and **run it without reading every line**. [`agents/log-triage/`](agents/log-triage/) is the
+first entry: a log summariser that declares exactly what it can touch
+(`@capabilities [fs.list, fs.cat, time.now_iso]`). `crush-run caps` shows what it needs without
+running it, a run without those grants is refused before anything executes, and a variant that
+quietly posts the summary to a server doesn't compile, or, if the agent also edits the declaration,
+is visible in that one line and refused by the same grants. See the README there for the whole
+walkthrough with real output.
 
 ## Real language constraints every model had to work around
 
