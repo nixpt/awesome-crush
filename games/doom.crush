@@ -1,0 +1,813 @@
+// doom-crush: a native raycaster game in pure Crush.
+//
+// Zero declared capability grants: io.print / io.read_line / sys.args /
+// sys.exit are ambient. No polyglot, no process.exec, no dependencies.
+//
+// Fixed-point math throughout (x1000). DDA grid traversal for exact
+// perpendicular wall distances (no fisheye), per-column depth buffer
+// for billboard sprites.
+//
+// Controls (line-buffered, one line at a time; multi-char strings run
+// sequentially, e.g. "wwwf"): w/s move, a/d turn 15 degrees, ,/. strafe,
+// f fire, e use/open door, z wait, m toggle minimap, q quit.
+// Input stays line-buffered until a terminal capability exists
+// (crush-ast#636).
+
+fn abs_i(n) {
+    if n < 0 {
+        return 0 - n
+    }
+    return n
+}
+
+fn min_i(a, b) {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+fn max_i(a, b) {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+// Integer square root (Newton), n >= 0.
+fn isqrt(n) {
+    if n <= 0 {
+        return 0
+    }
+    let x = n
+    let y = (x + 1) / 2
+    while y < x {
+        x = y
+        y = (x + n / x) / 2
+    }
+    return x
+}
+
+fn new_game() {
+    // 16x16 map. 0 empty, 1 brick, 2 tech, 3 door (closed),
+    // 4 door (open), 9 exit tile. Column x=7 is the dividing wall;
+    // the only way east is the door at (7,8). Exit at (13,8).
+    let map = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 1, 1, 0, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 9, 0, 1, 1, 0, 1, 1, 0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+    let s = { map: map, px: 1500, py: 1500, dirx: 1000, diry: 0, planex: 0, planey: 660, hp: 100, ammo: 24, kills: 0, moves: 0, flash: 0, minimap: 1, msg: "find the exit. mind the imps.", ex: [5500, 12500, 10500], ey: [1500, 3500, 12500], ehp: [60, 60, 60], ealive: [1, 1, 1], pkx: [1500, 5500, 9500], pky: [14500, 14500, 14500], pktype: [1, 2, 1], pktaken: [0, 0, 0], depth: []}
+    return s
+}
+
+fn tile_at(s, tx, ty) {
+    if tx < 0 || tx >= 16 || ty < 0 || ty >= 16 {
+        return 1
+    }
+    return s.map[ty * 16 + tx]
+}
+
+fn solid(v) {
+    if v == 1 || v == 2 || v == 3 {
+        return 1
+    }
+    return 0
+}
+
+fn blocked_at(s, x, y) {
+    return solid(tile_at(s, x / 1000, y / 1000))
+}
+
+// Sampled line of sight between two fixed-point positions.
+fn los(s, x0, y0, x1, y1) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let dist = isqrt(dx * dx + dy * dy)
+    if dist == 0 {
+        return 1
+    }
+    let steps = dist / 200 + 1
+    let i = 1
+    while i < steps {
+        let x = x0 + dx * i / steps
+        let y = y0 + dy * i / steps
+        if blocked_at(s, x, y) == 1 {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+fn dist2(x0, y0, x1, y1) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    return isqrt(dx * dx + dy * dy)
+}
+
+// One DDA ray. Returns [perp_dist_x1000, side, wall_type].
+// side 0 = x-side (vertical wall face), 1 = y-side.
+fn cast_ray(s, rdx, rdy) {
+    let mapx = s.px / 1000
+    let mapy = s.py / 1000
+    let ddx = 100000000
+    let ddy = 100000000
+    if rdx != 0 {
+        ddx = 1000000 / abs_i(rdx)
+    }
+    if rdy != 0 {
+        ddy = 1000000 / abs_i(rdy)
+    }
+    let stepx = 1
+    let stepy = 1
+    let sdx = 0
+    let sdy = 0
+    if rdx < 0 {
+        stepx = 0 - 1
+        sdx = (s.px - mapx * 1000) * ddx / 1000
+    } else {
+        sdx = ((mapx + 1) * 1000 - s.px) * ddx / 1000
+    }
+    if rdy < 0 {
+        stepy = 0 - 1
+        sdy = (s.py - mapy * 1000) * ddy / 1000
+    } else {
+        sdy = ((mapy + 1) * 1000 - s.py) * ddy / 1000
+    }
+    let side = 0
+    let wall = 1
+    let guard = 0
+    while guard < 64 {
+        if sdx < sdy {
+            sdx = sdx + ddx
+            mapx = mapx + stepx
+            side = 0
+        } else {
+            sdy = sdy + ddy
+            mapy = mapy + stepy
+            side = 1
+        }
+        wall = tile_at(s, mapx, mapy)
+        if solid(wall) == 1 {
+            break
+        }
+        guard = guard + 1
+    }
+    let perp = 0
+    if side == 0 {
+        perp = sdx - ddx
+    } else {
+        perp = sdy - ddy
+    }
+    if perp < 100 {
+        perp = 100
+    }
+    return [perp, side, wall]
+}
+
+fn wall_char(wall, side, perp, row, col) {
+    // Distance fog bands.
+    let band = 3
+    if perp < 2500 {
+        band = 0
+    } else {
+        if perp < 5000 {
+            band = 1
+        } else {
+            if perp < 9000 {
+                band = 2
+            }
+        }
+    }
+    if wall == 3 {
+        // Door: vertical stripes.
+        if col % 4 == 0 {
+            return "|"
+        }
+        if band >= 3 {
+            return ":"
+        }
+        return "D"
+    }
+    if wall == 2 {
+        // Tech wall.
+        if side == 0 {
+            if band == 0 {
+                return "%"
+            }
+            if band == 1 {
+                return "&"
+            }
+            if band == 2 {
+                return "="
+            }
+            return "-"
+        }
+        if band == 0 {
+            return "&"
+        }
+        if band == 1 {
+            return "="
+        }
+        if band == 2 {
+            return "-"
+        }
+        return "."
+    }
+    // Brick, with a mortar line every fourth row.
+    if row % 4 == 3 && band <= 1 {
+        return "-"
+    }
+    if side == 0 {
+        if band == 0 {
+            return "@"
+        }
+        if band == 1 {
+            return "#"
+        }
+        if band == 2 {
+            return "+"
+        }
+        return ":"
+    }
+    if band == 0 {
+        return "#"
+    }
+    if band == 1 {
+        return "+"
+    }
+    if band == 2 {
+        return ":"
+    }
+    return "."
+}
+
+fn imp_art() {
+    return ["^   ^", "\\o o/", "  V  ", "/|#|\\", " |#| ", "/   \\"]
+}
+
+fn draw_sprite(s, grid, depth, wx, wy, art, scale_num) {
+    let width = 64
+    let height = 20
+    let relx = wx - s.px
+    let rely = wy - s.py
+    let forward = (relx * s.dirx + rely * s.diry) / 1000
+    if forward <= 200 {
+        return 0
+    }
+    let lateral = (relx * s.planex + rely * s.planey) / 660
+    let center = width / 2 + lateral * width * 1000 / (forward * 1320)
+    let h = 40000 * scale_num / (forward * 100)
+    if h > height * 2 {
+        h = height * 2
+    }
+    if h < 1 {
+        return 0
+    }
+    let w = h / 2
+    if w < 1 {
+        w = 1
+    }
+    let top = (height - h) / 2
+    let left = center - w / 2
+    let rows = len(art)
+    let r = 0
+    while r < h {
+        let sy = top + r
+        if sy >= 0 && sy < height {
+            let arow = art[r * rows / h]
+            let acols = len(arow)
+            let c = 0
+            while c < w {
+                let sx = left + c
+                if sx >= 0 && sx < width {
+                    if forward < depth[sx] {
+                        let ch = str.char_at(arow, c * acols / w)
+                        if ch != " " {
+                            grid[sy][sx] = ch
+                        }
+                    }
+                }
+                c = c + 1
+            }
+        }
+        r = r + 1
+    }
+    return forward
+}
+
+fn render(s) {
+    let width = 64
+    let height = 20
+    let nl = str.chr(10)
+    let grid = []
+    let row = 0
+    while row < height {
+        let line = []
+        let c = 0
+        while c < width {
+            if row < height / 2 {
+                line.push(" ")
+            } else {
+                line.push(".")
+            }
+            c = c + 1
+        }
+        grid.push(line)
+        row = row + 1
+    }
+    let depth = []
+    let col = 0
+    while col < width {
+        let cam = col * 2000 / width - 1000
+        let rdx = s.dirx + s.planex * cam / 1000
+        let rdy = s.diry + s.planey * cam / 1000
+        let hit = cast_ray(s, rdx, rdy)
+        let perp = hit[0]
+        depth.push(perp)
+        let h = 40000 / perp
+        if h > height {
+            h = height
+        }
+        let top = (height - h) / 2
+        let r = 0
+        while r < h {
+            grid[top + r][col] = wall_char(hit[2], hit[1], perp, top + r, col)
+            r = r + 1
+        }
+        col = col + 1
+    }
+    s.depth = depth
+    // Exit marker pillar.
+    draw_sprite(s, grid, depth, 13500, 8500, ["EXIT", " XX ", " XX ", " XX "], 70)
+    // Pickups.
+    let i = 0
+    while i < len(s.pkx) {
+        if s.pktaken[i] == 0 {
+            if s.pktype[i] == 1 {
+                draw_sprite(s, grid, depth, s.pkx[i], s.pky[i], [" + ", "+++", " + "], 35)
+            } else {
+                draw_sprite(s, grid, depth, s.pkx[i], s.pky[i], ["[A]", "[A]"], 35)
+            }
+        }
+        i = i + 1
+    }
+    // Enemies, far to near (simple selection over at most a handful).
+    let order = []
+    i = 0
+    while i < len(s.ex) {
+        if s.ealive[i] == 1 {
+            order.push(i)
+        }
+        i = i + 1
+    }
+    let a = 0
+    while a < len(order) {
+        let b = a + 1
+        while b < len(order) {
+            let da = dist2(s.px, s.py, s.ex[order[a]], s.ey[order[a]])
+            let db = dist2(s.px, s.py, s.ex[order[b]], s.ey[order[b]])
+            if db > da {
+                let tmp = order[a]
+                order[a] = order[b]
+                order[b] = tmp
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    i = 0
+    while i < len(order) {
+        let e = order[i]
+        draw_sprite(s, grid, depth, s.ex[e], s.ey[e], imp_art(), 80)
+        i = i + 1
+    }
+    // Crosshair and weapon viewmodel.
+    grid[height / 2][width / 2] = "+"
+    let gun = ["    |    ", "   /|\\   ", "  /###\\  ", " /#####\\ "]
+    if s.flash == 1 {
+        gun = [" \\ * * / ", "  \\|*|/  ", "  /###\\  ", " /#####\\ "]
+    }
+    let gr = 0
+    while gr < len(gun) {
+        let grow = gun[gr]
+        let gc = 0
+        while gc < len(grow) {
+            let ch = str.char_at(grow, gc)
+            if ch != " " {
+                grid[height - len(gun) + gr][width / 2 - 4 + gc] = ch
+            }
+            gc = gc + 1
+        }
+        gr = gr + 1
+    }
+    // Emit frame.
+    let out = "DOOM-crush  E1M1" + nl
+    out = out + "+" + repeat("-", width) + "+" + nl
+    row = 0
+    while row < height {
+        out = out + "|"
+        let c = 0
+        while c < width {
+            out = out + grid[row][c]
+            c = c + 1
+        }
+        out = out + "|" + nl
+        row = row + 1
+    }
+    out = out + "+" + repeat("-", width) + "+" + nl
+    out = out + "HP " + s.hp + "  AMMO " + s.ammo + "  KILLS " + s.kills + "  MOVES " + s.moves + nl
+    out = out + s.msg + nl
+    if s.minimap == 1 {
+        out = out + minimap(s)
+    }
+    print(out)
+    return 0
+}
+
+fn repeat(ch, n) {
+    let out = ""
+    let i = 0
+    while i < n {
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+fn minimap(s) {
+    let nl = str.chr(10)
+    let out = ""
+    let ty = 0
+    while ty < 16 {
+        let tx = 0
+        while tx < 16 {
+            let ch = " "
+            let v = tile_at(s, tx, ty)
+            if v == 1 {
+                ch = "#"
+            }
+            if v == 2 {
+                ch = "%"
+            }
+            if v == 3 {
+                ch = "D"
+            }
+            if v == 4 {
+                ch = "/"
+            }
+            if v == 9 {
+                ch = "X"
+            }
+            let i = 0
+            while i < len(s.pkx) {
+                if s.pktaken[i] == 0 && s.pkx[i] / 1000 == tx && s.pky[i] / 1000 == ty {
+                    if s.pktype[i] == 1 {
+                        ch = "+"
+                    } else {
+                        ch = "a"
+                    }
+                }
+                i = i + 1
+            }
+            i = 0
+            while i < len(s.ex) {
+                if s.ealive[i] == 1 && s.ex[i] / 1000 == tx && s.ey[i] / 1000 == ty {
+                    ch = "E"
+                }
+                i = i + 1
+            }
+            if s.px / 1000 == tx && s.py / 1000 == ty {
+                ch = "@"
+            }
+            out = out + ch
+            tx = tx + 1
+        }
+        out = out + nl
+        ty = ty + 1
+    }
+    return out
+}
+
+fn try_move(s, dx, dy) {
+    let nx = s.px + dx
+    let ny = s.py + dy
+    let r = 200
+    if blocked_at(s, nx - r, s.py - r) == 0 && blocked_at(s, nx + r, s.py - r) == 0 && blocked_at(s, nx - r, s.py + r) == 0 && blocked_at(s, nx + r, s.py + r) == 0 {
+        s.px = nx
+    }
+    if blocked_at(s, s.px - r, ny - r) == 0 && blocked_at(s, s.px + r, ny - r) == 0 && blocked_at(s, s.px - r, ny + r) == 0 && blocked_at(s, s.px + r, ny + r) == 0 {
+        s.py = ny
+    }
+    return 0
+}
+
+fn turn(s, sign) {
+    // 15 degrees: cos 966, sin 259 (x1000).
+    let sn = 259 * sign
+    let ndx = (s.dirx * 966 - s.diry * sn) / 1000
+    let ndy = (s.dirx * sn + s.diry * 966) / 1000
+    let len_dir = isqrt(ndx * ndx + ndy * ndy)
+    if len_dir > 0 {
+        ndx = ndx * 1000 / len_dir
+        ndy = ndy * 1000 / len_dir
+    }
+    s.dirx = ndx
+    s.diry = ndy
+    s.planex = 0 - s.diry * 66 / 100
+    s.planey = s.dirx * 66 / 100
+    return 0
+}
+
+fn check_pickups(s) {
+    let i = 0
+    while i < len(s.pkx) {
+        if s.pktaken[i] == 0 && s.pkx[i] / 1000 == s.px / 1000 && s.pky[i] / 1000 == s.py / 1000 {
+            s.pktaken[i] = 1
+            if s.pktype[i] == 1 {
+                s.hp = min_i(100, s.hp + 25)
+                s.msg = "picked up health (+25)"
+            } else {
+                s.ammo = s.ammo + 12
+                s.msg = "picked up ammo (+12)"
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn enemy_turn(s) {
+    let i = 0
+    while i < len(s.ex) {
+        if s.ealive[i] == 1 {
+            let d = dist2(s.px, s.py, s.ex[i], s.ey[i])
+            if d < 1200 {
+                s.hp = s.hp - 10
+                s.msg = "an imp claws you (-10 hp)"
+            } else {
+                if d < 8000 && los(s, s.ex[i], s.ey[i], s.px, s.py) == 1 {
+                    let dx = s.px - s.ex[i]
+                    let dy = s.py - s.ey[i]
+                    let nx = s.ex[i]
+                    let ny = s.ey[i]
+                    if abs_i(dx) >= abs_i(dy) {
+                        if dx > 0 {
+                            nx = nx + 400
+                        } else {
+                            nx = nx - 400
+                        }
+                    } else {
+                        if dy > 0 {
+                            ny = ny + 400
+                        } else {
+                            ny = ny - 400
+                        }
+                    }
+                    if blocked_at(s, nx, ny) == 0 {
+                        s.ex[i] = nx
+                        s.ey[i] = ny
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn fire(s) {
+    if s.ammo <= 0 {
+        s.msg = "click. no ammo."
+        return 0
+    }
+    s.ammo = s.ammo - 1
+    s.flash = 1
+    let wall_dist = 100000
+    if len(s.depth) > 32 {
+        wall_dist = s.depth[32]
+    }
+    let best = 0 - 1
+    let best_forward = 100000
+    let i = 0
+    while i < len(s.ex) {
+        if s.ealive[i] == 1 {
+            let relx = s.ex[i] - s.px
+            let rely = s.ey[i] - s.py
+            let forward = (relx * s.dirx + rely * s.diry) / 1000
+            let lateral = (relx * s.planex + rely * s.planey) / 660
+            if forward > 200 && forward < wall_dist && abs_i(lateral) < 400 && forward < best_forward {
+                best = i
+                best_forward = forward
+            }
+        }
+        i = i + 1
+    }
+    if best >= 0 {
+        s.ehp[best] = s.ehp[best] - 34
+        if s.ehp[best] <= 0 {
+            s.ealive[best] = 0
+            s.kills = s.kills + 1
+            s.msg = "imp down. kills " + s.kills
+        } else {
+            s.msg = "hit the imp"
+        }
+    } else {
+        s.msg = "you fire into the dark"
+    }
+    return 0
+}
+
+fn use_door(s) {
+    let fx = (s.px + s.dirx) / 1000
+    let fy = (s.py + s.diry) / 1000
+    let px = s.px / 1000
+    let py = s.py / 1000
+    let spots = [[fx, fy], [px + 1, py], [px - 1, py], [px, py + 1], [px, py - 1]]
+    let i = 0
+    while i < len(spots) {
+        let tx = spots[i][0]
+        let ty = spots[i][1]
+        if tile_at(s, tx, ty) == 3 {
+            s.map[ty * 16 + tx] = 4
+            s.msg = "the door grinds open"
+            return 1
+        }
+        i = i + 1
+    }
+    s.msg = "nothing to use here"
+    return 0
+}
+
+// Returns 0 continue, 1 quit, 2 win, 3 death.
+fn do_action(s, cmd) {
+    s.flash = 0
+    if cmd == "q" {
+        return 1
+    }
+    if cmd == "m" {
+        if s.minimap == 1 {
+            s.minimap = 0
+        } else {
+            s.minimap = 1
+        }
+        s.msg = "minimap toggled"
+        return 0
+    }
+    let acted = 1
+    if cmd == "w" {
+        try_move(s, s.dirx / 2, s.diry / 2)
+        s.msg = "you advance"
+    } else {
+        if cmd == "s" {
+            try_move(s, 0 - s.dirx / 2, 0 - s.diry / 2)
+            s.msg = "you back up"
+        } else {
+            if cmd == "a" {
+                turn(s, 0 - 1)
+                s.msg = "you turn left"
+            } else {
+                if cmd == "d" {
+                    turn(s, 1)
+                    s.msg = "you turn right"
+                } else {
+                    if cmd == "," {
+                        try_move(s, s.diry / 2, 0 - s.dirx / 2)
+                        s.msg = "you strafe left"
+                    } else {
+                        if cmd == "." {
+                            try_move(s, 0 - s.diry / 2, s.dirx / 2)
+                            s.msg = "you strafe right"
+                        } else {
+                            if cmd == "f" {
+                                fire(s)
+                            } else {
+                                if cmd == "e" {
+                                    use_door(s)
+                                } else {
+                                    if cmd == "z" {
+                                        s.msg = "you wait"
+                                    } else {
+                                        acted = 0
+                                        s.msg = "unknown command: " + cmd
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if acted == 0 {
+        return 0
+    }
+    s.moves = s.moves + 1
+    check_pickups(s)
+    if tile_at(s, s.px / 1000, s.py / 1000) == 9 {
+        s.msg = "you reached the exit"
+        return 2
+    }
+    enemy_turn(s)
+    if s.hp <= 0 {
+        s.hp = 0
+        s.msg = "you died"
+        return 3
+    }
+    return 0
+}
+
+fn banner(lines) {
+    let nl = str.chr(10)
+    let out = "+" + repeat("-", 40) + "+" + nl
+    let i = 0
+    while i < len(lines) {
+        let line = lines[i]
+        let pad = 40 - len(line)
+        let left = pad / 2
+        out = out + "|" + repeat(" ", left) + line + repeat(" ", pad - left) + "|" + nl
+        i = i + 1
+    }
+    out = out + "+" + repeat("-", 40) + "+"
+    print(out)
+    return 0
+}
+
+fn end_screen(s, code) {
+    if code == 2 {
+        banner(["YOU WIN", "E1M1 cleared", "kills " + s.kills + "  moves " + s.moves + "  hp " + s.hp])
+    } else {
+        if code == 3 {
+            banner(["YOU DIED", "the imps keep E1M1", "kills " + s.kills + "  moves " + s.moves])
+        } else {
+            print("rip and tear, until it is done")
+        }
+    }
+    return 0
+}
+
+fn usage() {
+    print("usage: doom.crush [--demo] [--help]")
+    print("controls: w/s move, a/d turn, ,/. strafe, f fire, e use, z wait, m minimap, q quit")
+    print("one line at a time; multi-char strings run sequentially (wwwf)")
+    return 0
+}
+
+fn main() {
+    let args = sys.args()
+    let demo = 0
+    let i = 0
+    while i < len(args) {
+        if args[i] == "--demo" {
+            demo = 1
+        } else {
+            if args[i] == "--help" {
+                usage()
+                return
+            }
+            io.eprint("error: unknown argument: " + args[i])
+            usage()
+            sys.exit(2)
+        }
+        i = i + 1
+    }
+    let s = new_game()
+    render(s)
+    if demo == 1 {
+        let script = "ffddwwaaww"
+        let j = 0
+        let code = 0
+        while j < len(script) {
+            code = do_action(s, str.char_at(script, j))
+            render(s)
+            if code != 0 {
+                break
+            }
+            j = j + 1
+        }
+        print("demo summary: kills " + s.kills + " hp " + s.hp + " ammo " + s.ammo + " moves " + s.moves)
+        return
+    }
+    while true {
+        let line = io.read_line()
+        if line == null {
+            print("rip and tear, until it is done")
+            return
+        }
+        let j = 0
+        while j < len(line) {
+            let code = do_action(s, str.char_at(line, j))
+            render(s)
+            if code == 2 {
+                end_screen(s, 2)
+                return
+            }
+            if code == 3 {
+                end_screen(s, 3)
+                sys.exit(1)
+            }
+            if code == 1 {
+                end_screen(s, 1)
+                return
+            }
+            j = j + 1
+        }
+    }
+}
