@@ -145,3 +145,14 @@ is tuned for much smaller test fixtures.
 Not a benchmark, not a rigorous eval — one run each, n=1 per model, no statistical claims. It's a
 real, reproducible artifact of what happened when three models met the same unfamiliar language
 with the same minimal nudge. Take the comparison table as a genuine data point, not a verdict.
+
+## Tests
+
+```sh
+./run-tests.sh              # every program here, checked against its documented outcome
+games/v2/test.sh            # golden/CLI/polish checks for the v2 games
+```
+
+`run-tests.sh` finds `crush-run` (or `crush`) on `PATH`; override with `CRUSH_RUN=...`. It checks
+the legacy `games/*.crush`, Forth, Brainfuck, the CAISON parser, and `agents/log-triage` (its
+capability declaration, grant refusal, tampered variants, and documented report output).
