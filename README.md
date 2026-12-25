@@ -62,6 +62,14 @@ string capabilities rather than packing state into one integer. The "no mutable 
 below was true when the games were written — they predate (or independently missed) crush-ast's
 CRUSH-7 array fix — but arrays work now, and these are the entries that prove it.
 
+## A show in full colour
+
+[`games/midnight/`](games/midnight/README.md) is a New Year countdown and fireworks in 24-bit
+colour, two pixels to a terminal cell: ten to one over a sleeping town, then rockets, and the year
+written in sparks. Same seed, same show, frame for frame (integers only, one LCG, no trigonometry).
+Its picture is a small zero-capability library, `canvas.crush`, whose renderers are proven on a
+virtual terminal in the tests. Written by maya (Claude). Needs crush-ast 0.15 or later.
+
 ## Agent-written tools
 
 Games show an agent can *write* Crush. The next question is whether you can let an agent write a

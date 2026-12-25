@@ -1,0 +1,234 @@
+// Tests for canvas.crush. One "ok <name>" line per passing check; the last
+// line is "canvas: N passed, M failed", and a failure exits 1.
+//
+//   crush-run run --max-steps unlimited games/midnight/test_canvas.crush
+//
+// The renderers are checked the strong way: a tiny terminal written here
+// replays their escapes, and its screen must equal the canvas.
+
+import canvas { canvas, copy, get, set, add, lighten, fade, clear, fill, rgb, red, green, blue, mix_add, scale, lerp, render, render_diff, render_plain, digest, rows, luma }
+
+fn check(t, name, cond) {
+    if cond {
+        print("ok " + name)
+        t.pass = t.pass + 1
+    } else {
+        print("FAIL " + name)
+        t.fail = t.fail + 1
+    }
+}
+
+// --- a virtual terminal -------------------------------------------------------
+// It knows exactly what canvas emits: ESC[r;cH, ESC[38;2;R;G;B;48;2;R;G;Bm,
+// ESC[0m and the upper half block. Each cell remembers [fg, bg]. Anything else
+// marks the screen broken, so a stray byte fails the test.
+
+fn term(w, h) {
+    let cells = []
+    for i in 0..(w * h) {
+        cells.push(-1)
+    }
+    return {"w": w, "h": h, "top": cells, "bottom": copy_list(cells), "row": 0, "col": 0, "fg": -1, "bg": -1, "broken": ""}
+}
+
+fn copy_list(a) {
+    let out = []
+    for i in 0..len(a) {
+        out.push(a[i])
+    }
+    return out
+}
+
+fn apply(vt, s) {
+    let chars = str.split(s, "")
+    let esc = conv.chr(27)
+    let i = 0
+    while i < len(chars) {
+        let ch = chars[i]
+        if ch == esc {
+            if i + 1 >= len(chars) or chars[i + 1] != "[" {
+                vt.broken = "bare escape"
+                return vt
+            }
+            let j = i + 2
+            let params = ""
+            while j < len(chars) and (str.contains("0123456789;", chars[j])) {
+                params = params + chars[j]
+                j = j + 1
+            }
+            if j >= len(chars) {
+                vt.broken = "unterminated escape"
+                return vt
+            }
+            let fin = chars[j]
+            let p = str.split(params, ";")
+            if fin == "H" {
+                vt.row = conv.to_int(p[0]) - 1
+                vt.col = conv.to_int(p[1]) - 1
+            } else if fin == "m" {
+                if params == "0" {
+                    vt.fg = -1
+                    vt.bg = -1
+                } else if len(p) == 10 and p[0] == "38" and p[1] == "2" and p[5] == "48" and p[6] == "2" {
+                    vt.fg = rgb(conv.to_int(p[2]), conv.to_int(p[3]), conv.to_int(p[4]))
+                    vt.bg = rgb(conv.to_int(p[7]), conv.to_int(p[8]), conv.to_int(p[9]))
+                } else {
+                    vt.broken = "unknown colour " + params
+                    return vt
+                }
+            } else {
+                vt.broken = "unknown escape " + fin
+                return vt
+            }
+            i = j + 1
+        } else if ch == "▀" {
+            if vt.row < 0 or vt.col < 0 or vt.row >= vt.h or vt.col >= vt.w {
+                vt.broken = "drew outside the screen"
+                return vt
+            }
+            if vt.fg < 0 {
+                vt.broken = "drew with no colour set"
+                return vt
+            }
+            vt.top[vt.row * vt.w + vt.col] = vt.fg
+            vt.bottom[vt.row * vt.w + vt.col] = vt.bg
+            vt.col = vt.col + 1
+            i = i + 1
+        } else {
+            vt.broken = "stray character"
+            return vt
+        }
+    }
+    return vt
+}
+
+// Does the terminal show exactly this canvas?
+fn shows(vt, cv) {
+    if vt.broken != "" {
+        print("  terminal broken: " + vt.broken)
+        return false
+    }
+    for row in 0..rows(cv) {
+        for x in 0..cv.w {
+            if vt.top[row * vt.w + x] != get(cv, x, row * 2) or vt.bottom[row * vt.w + x] != get(cv, x, row * 2 + 1) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn lcg(rng) {
+    rng.s = (rng.s * 1103515245 + 12345) % 2147483648
+    return rng.s / 65536
+}
+
+fn random_canvas(w, h, rng, colours) {
+    let cv = canvas(w, h)
+    for i in 0..len(cv.px) {
+        cv.px[i] = colours[lcg(rng) % len(colours)]
+    }
+    return cv
+}
+
+// --- the tests ----------------------------------------------------------------
+
+fn main() {
+    let t = {"pass": 0, "fail": 0}
+
+    let c = rgb(12, 200, 255)
+    check(t, "rgb packs and unpacks", red(c) == 12 and green(c) == 200 and blue(c) == 255)
+    check(t, "rgb clamps", rgb(300, -5, 128) == rgb(255, 0, 128))
+    check(t, "mix_add stops at 255", mix_add(rgb(200, 10, 250), rgb(100, 10, 10)) == rgb(255, 20, 255))
+    check(t, "scale", scale(rgb(200, 100, 9), 1, 2) == rgb(100, 50, 4))
+    check(t, "lerp ends", lerp(rgb(0, 0, 0), rgb(100, 200, 50), 0, 4) == rgb(0, 0, 0) and lerp(rgb(0, 0, 0), rgb(100, 200, 50), 4, 4) == rgb(100, 200, 50))
+    check(t, "lerp middle", lerp(rgb(0, 100, 200), rgb(100, 0, 200), 1, 2) == rgb(50, 50, 200))
+    check(t, "luma", luma(rgb(255, 255, 255)) == 255 and luma(0) == 0)
+
+    let cv = canvas(5, 3)
+    check(t, "odd height rounds up", cv.h == 4 and rows(cv) == 2 and len(cv.px) == 20)
+    set(cv, 4, 3, c)
+    set(cv, 5, 0, c)
+    set(cv, -1, 0, c)
+    set(cv, 0, 4, c)
+    check(t, "set inside, ignore outside", get(cv, 4, 3) == c and digest(cv) != digest(canvas(5, 3)) and get(cv, 5, 0) == 0)
+    add(cv, 1, 1, rgb(200, 0, 0))
+    add(cv, 1, 1, rgb(200, 30, 0))
+    check(t, "add saturates", get(cv, 1, 1) == rgb(255, 30, 0))
+    lighten(cv, 1, 1, rgb(10, 90, 7))
+    check(t, "lighten keeps the brighter channel", get(cv, 1, 1) == rgb(255, 90, 7))
+    let before = copy(cv)
+    fade(cv, 1, 2)
+    check(t, "fade", get(cv, 1, 1) == rgb(127, 45, 3) and get(before, 1, 1) == rgb(255, 90, 7))
+    fill(cv, 3, 2, 9, 9, rgb(1, 2, 3))
+    check(t, "fill clips", get(cv, 4, 3) == rgb(1, 2, 3) and get(cv, 2, 2) == 0)
+    clear(cv, rgb(9, 9, 9))
+    check(t, "clear", get(cv, 0, 0) == rgb(9, 9, 9) and get(cv, 4, 3) == rgb(9, 9, 9))
+
+    let a = canvas(6, 4)
+    let b = canvas(6, 4)
+    set(a, 2, 2, c)
+    set(b, 2, 2, c)
+    check(t, "digest: same picture, same number", digest(a) == digest(b))
+    set(b, 2, 2, rgb(12, 200, 254))
+    check(t, "digest: one channel apart, different", digest(a) != digest(b))
+    check(t, "digest: size counts", digest(canvas(4, 6)) != digest(canvas(6, 4)))
+
+    let p = canvas(4, 4)
+    set(p, 0, 0, rgb(255, 255, 255))
+    set(p, 3, 3, rgb(0, 0, 255))
+    check(t, "render_plain", render_plain(p) == "@   \n   .\n")
+
+    // render: a blank terminal shows the canvas afterwards.
+    let rng = {"s": 7}
+    let pal = [0, rgb(255, 0, 0), rgb(0, 255, 0), rgb(10, 20, 30), rgb(255, 255, 255)]
+    let ok_full = true
+    for k in 0..6 {
+        let f = random_canvas(7, 6, rng, pal)
+        let vt = apply(term(7, 3), render(f))
+        if not shows(vt, f) {
+            ok_full = false
+        }
+    }
+    check(t, "render draws every cell (6 random pictures)", ok_full)
+
+    // render_diff: a terminal showing prev shows next afterwards.
+    let ok_diff = true
+    for k in 0..12 {
+        let prev = random_canvas(9, 8, rng, pal)
+        let next = copy(prev)
+        let n = lcg(rng) % 20
+        for m in 0..n {
+            next.px[lcg(rng) % len(next.px)] = pal[lcg(rng) % len(pal)]
+        }
+        let vt = apply(term(9, 4), render(prev))
+        apply(vt, render_diff(prev, next))
+        if not shows(vt, next) {
+            ok_diff = false
+        }
+    }
+    check(t, "render_diff turns prev into next (12 random pairs)", ok_diff)
+
+    // Every single-pixel change of a small picture.
+    let ok_single = true
+    let base = random_canvas(4, 4, rng, pal)
+    for i in 0..len(base.px) {
+        let next = copy(base)
+        next.px[i] = rgb(1, 2, 3)
+        let vt = apply(term(4, 2), render(base))
+        apply(vt, render_diff(base, next))
+        if not shows(vt, next) {
+            ok_single = false
+        }
+    }
+    check(t, "render_diff: every single-pixel change of a 4x4", ok_single)
+
+    check(t, "render_diff of the same picture is empty", render_diff(base, copy(base)) == "")
+    let other = canvas(5, 4)
+    check(t, "render_diff falls back to render on a new size", render_diff(base, other) == render(other))
+
+    print("canvas: " + conv.to_str(t.pass) + " passed, " + conv.to_str(t.fail) + " failed")
+    if t.fail > 0 {
+        sys.exit(1)
+    }
+}

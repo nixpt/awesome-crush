@@ -1,0 +1,27 @@
+t=20 sparks=0 digest=2186961902
+t=40 sparks=0 digest=3581441119
+t=60 sparks=0 digest=43980163
+t=80 sparks=0 digest=1243868928
+t=100 sparks=0 digest=1916506571
+t=120 sparks=0 digest=1947111453
+t=140 sparks=1 digest=600670895
+t=160 sparks=3 digest=3660539198
+t=180 sparks=54 digest=2750669097
+t=200 sparks=149 digest=492471505
+t=220 sparks=682 digest=2066668393
+t=240 sparks=989 digest=605604996
+t=260 sparks=1096 digest=1265271682
+t=280 sparks=866 digest=928257233
+t=300 sparks=983 digest=236743367
+t=320 sparks=981 digest=4051425765
+t=340 sparks=1088 digest=4112014770
+t=360 sparks=1070 digest=1634752449
+t=380 sparks=1094 digest=1704177927
+t=400 sparks=1156 digest=641773033
+t=420 sparks=990 digest=995722152
+t=440 sparks=937 digest=4013940310
+t=460 sparks=881 digest=3568198248
+t=480 sparks=1078 digest=1769180638
+t=500 sparks=1055 digest=3442567592
+t=520 sparks=528 digest=2900791817
+summary: seed=5 year=2027 size=96x56 ticks=520 bursts=53 digest=2900791817
