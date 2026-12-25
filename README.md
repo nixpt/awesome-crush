@@ -28,16 +28,18 @@ they now also live), this repo collects them side by side with the story of how 
 | [`games/lights_out.crush`](games/lights_out.crush) | qwen38-base (base Qwen3.8-27B) | Board as a 25-bit bitfield integer | Clean on first try; extended tictactoe's integer-encoding trick to a bitfield; the only one of the three dispatched models that proactively ran the full project conformance suite (874 tests) before declaring done |
 | [`games/game_of_life.crush`](games/game_of_life.crush) | Claude (hand-written, not dispatched) | Board as a 25-bit bitfield integer | Conway's Game of Life — a different category entirely (cellular automaton, not a 2-player game or a scramble-and-solve puzzle); genuinely used the manifest-level AI-native annotations (`@module`/`@decision`/`@invariant`) and found a real compiler bug doing so — see below |
 | [`games/blackjack.crush`](games/blackjack.crush) | OpenCode | Scalar hand totals and deck position | A pure-Crush card game: deterministic 52-card permutation, soft-ace scoring, recursive hit/stand play, dealer resolution, and bankroll across six rounds |
+| [`games/blackjack_interactive.crush`](games/blackjack_interactive.crush) | Claude (interactive counterpart to blackjack) | Scalar hand totals, deck index and seed threaded through recursion; hand as a space-separated string | Reads bets and hit/stand choices with `io.read()`, uses array lookup and `for` loops for card display; natural 21 pays 3:2, dealer stands on all 17s, exit with bet `0` or `q` |
 | [`games/pong-deepseek.crush`](games/pong-deepseek.crush) | cece / bro (DeepSeek-v4) | Many scalar args threaded through recursion | A second, independent take on Pong (distinct from Ornith's) — two self-playing paddles with an LCG-driven hesitation model; also merged into `crush-ast`'s own `examples/crush/` |
 | [`games/fifteen_puzzle.crush`](games/fifteen_puzzle.crush) | bro (DeepSeek-v4) | 15 tiles packed as base-16 nibbles in one i64, blank as a separate scalar | From the captain's own separate bro session (not one of this repo's dispatches) — that session finished the code but hung before it could commit; recovered and verified here. The most algorithmically sophisticated entry: real IDA* (iterative-deepening A*) with a Manhattan-distance heuristic, seeded-LCG scramble, packed move-path replay. Verified solving a 30-move scramble optimally in 6 moves — matching the initial heuristic estimate exactly |
 | [`games/breakout.crush`](games/breakout.crush) | cece (DeepSeek-v4) | 30 bricks as one bit each in a single integer | Classic brick-breaker — AI paddle tracks the ball's x-position, angle changes based on paddle-hit offset. Same bitfield-in-an-integer trick as `lights_out`/`game_of_life`. Verified: runs to completion, score tracks the brick count exactly (140 = 14 bricks × 10) |
 | [`games/rps_tournament.crush`](games/rps_tournament.crush) | bro (Muse) | Bot strategies as pure functions; scores as scalars threaded through calls | Rock-Paper-Scissors bot tournament: three deterministic bots (always-rock, cycler, copycat) round-robin, 5 rounds/match; ASCII standings bar chart + trophy. Compiled first try; results hand-verified (Cycler champion, 14 pts) |
 
-All nine are self-playing (no interactive input — Crush currently has no keyboard/stdin), and all
-nine run to a deterministic, verifiable conclusion. The original eight thread their entire game
-state through recursion-as-arguments rather than mutable arrays (a real language constraint, not
-a stylistic choice — see below); the RPS tournament instead threads scalar scores through
-sequential match calls over `while` loops.
+Nine of the ten are self-playing and run to a deterministic, verifiable conclusion;
+`blackjack_interactive.crush` is the interactive exception, reading bets and hit/stand choices with
+`io.read()` and leaving on EOF or a 0 bet. The original eight thread their entire game state
+through recursion-as-arguments rather than mutable arrays (a real language constraint, not a
+stylistic choice — see below); the RPS tournament instead threads scalar scores through sequential
+match calls over `while` loops.
 
 ## Beyond the games
 
@@ -75,22 +77,28 @@ walkthrough with real output.
 
 ## Real language constraints every model had to work around
 
-Discovered independently, converged on the same answers:
+Discovered independently, converged on the same answers. These were the constraints when the
+original single-file games were written; several have since been lifted — arrays are mutable,
+`io.read()` and `time.sleep` exist, imports resolve through `-L`, and `math.seed` /
+`math.random_int` provide numeric RNG (see `games/v2/` and `blackjack_interactive.crush`). The
+bullets keep the original wording for context.
 
-- **No mutable array index-assignment, no chainable `.push()`.** All persistent per-tick state —
-  ball position, board contents, scores, RNG seed — has to be passed as plain function arguments
-  and threaded through recursive self-calls. Two different encoding strategies emerged: many
-  separate scalar arguments (pong), or packing the whole board into a single integer via a
+- **No mutable array index-assignment, no chainable `.push()` (then).** All persistent per-tick
+  state — ball position, board contents, scores, RNG seed — had to be passed as plain function
+  arguments and threaded through recursive self-calls. Two different encoding strategies emerged:
+  many separate scalar arguments (pong), or packing the whole board into a single integer via a
   positional radix (base-3 for tic-tac-toe's 3 cell states, a 25-bit field for Lights Out's 2).
-- **No numeric RNG.** Every game that needs "randomness" hand-rolls a seeded linear congruential
-  generator, making every run fully deterministic and reproducible.
-- **No interactive stdin, no sleep.** Nothing here takes keyboard input — every game plays itself
-  against itself (or, for Lights Out, against its own solver).
-- **No cross-file `import`.** The standalone `crushc`/`crush-run` toolchain cannot share code
-  between `.crush` files: an `import` statement compiles to an unregistered `module.load`
-  capability and the imported functions never resolve (every in-repo example that uses `import`
-  is `expect-error`). This is why `forth/` and `brainfuck/` carry an identical `scan()` helper
-  rather than a shared module — it is copy-pasted and documented as such in each file.
+- **No numeric RNG (then).** Every game that needs "randomness" hand-rolls a seeded linear
+  congruential generator, making every run fully deterministic and reproducible.
+- **No interactive stdin, no sleep (then).** The original self-playing games take no input and play
+  themselves (or, for Lights Out, themselves against their own solver). `blackjack_interactive.crush`
+  now reads bets and moves with `io.read()`, and `games/v2` uses `time.sleep`.
+- **No cross-file `import` (then).** The standalone `crushc`/`crush-run` toolchain of the time
+  could not share code between `.crush` files: an `import` statement compiled to an unregistered
+  `module.load` capability and the imported functions never resolved. This is why `forth/` and
+  `brainfuck/` carry an identical `scan()` helper rather than a shared module — it is copy-pasted
+  and documented as such in each file. Imports now resolve through `-L` (as `games/v2/` does with
+  facet).
 - **A real compiler bug, found chasing pong.crush's first version**: a function whose body's last
   statement is `if { return; } else { <call>; }` — with nothing after — compiles to bytecode
   missing a terminator, and the VM crashes at runtime with `truncated instruction at N`. The
