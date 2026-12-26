@@ -67,4 +67,4 @@ games/midnight/test.sh          # CRUSH_RUN=/path/to/crush-run to choose the bin
 - The show, headless, against golden digests for three seeds and sizes; the same seed twice gives the same show and
   another seed does not.
 
-Needs crush-ast 0.15 or later (it uses `io.flush`); tested on 0.15.5. `canvas.crush` and its tests also run on 0.13.
+Runs on crush-run 0.13.0 and 0.15.5 (both checked with `test.sh`). `crush-run run` writes each `io.write` at once, so no flush is needed.

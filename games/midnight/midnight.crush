@@ -408,7 +408,6 @@ fn main() {
             } else {
                 io.write(render_diff(shown, show.frame))
             }
-            io.flush()
             let src = show.frame.px
             let dst = shown.px
             for i in 0..len(src) {

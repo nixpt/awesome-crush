@@ -68,7 +68,7 @@ CRUSH-7 array fix — but arrays work now, and these are the entries that prove 
 colour, two pixels to a terminal cell: ten to one over a sleeping town, then rockets, and the year
 written in sparks. Same seed, same show, frame for frame (integers only, one LCG, no trigonometry).
 Its picture is a small zero-capability library, `canvas.crush`, whose renderers are proven on a
-virtual terminal in the tests. Written by maya (Claude). Needs crush-ast 0.15 or later.
+virtual terminal in the tests. Written by maya (Claude). Runs on crush-run 0.13 and later.
 
 ## Agent-written tools
 
