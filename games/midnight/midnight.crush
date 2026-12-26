@@ -1,0 +1,434 @@
+// Midnight — a New Year countdown and fireworks over a sleeping town.
+//
+//   crush-run run --time --max-steps unlimited --max-wall-ms unlimited \
+//       --max-output 1000000000 games/midnight/midnight.crush
+//
+// Ten, nine, ... one, then rockets, and the new year written in sparks.
+// Options (after the program path):
+//   --seed N      the town, the stars and every rocket (default 2027)
+//   --year N      the year the sparks write (default 2027)
+//   --fps N       frames a second (default 20); 0 draws as fast as it can
+//   --size WxH    the picture in pixels; H/2 terminal rows (default 96x56)
+//   --headless    no picture: one digest line per second, then the summary
+//   --until N     stop after tick N (20 ticks a second; the show is 520)
+//
+// Same seed, same options: the same show, frame for frame. Integers only. The
+// clock only paces the frames (hence --time); nothing drawn depends on it.
+
+import canvas { canvas, set, get, add, lighten, rgb, red, green, blue, scale, lerp, mix_add, render, render_diff, digest, rows }
+
+// --- a seeded LCG (glibc constants, 31 bits, high bits used) ---------------
+
+fn next_state(s) {
+    return (s * 1103515245 + 12345) % 2147483648
+}
+
+// A random integer in 0..n-1 from the state held in rng.s.
+fn rand(rng, n) {
+    rng.s = next_state(rng.s)
+    return (rng.s / 65536) % n
+}
+
+// --- a 3x5 font for the digits ----------------------------------------------
+
+fn glyph(d) {
+    let g = ["111101101101111", "010110010010111", "111001111100111", "111001111001111", "101101111001001", "111100111001111", "111100111101111", "111001010010010", "111101111101111", "111101111001111"]
+    return g[d]
+}
+
+// The pixels of a number in the font, each block `px` pixels square, as a
+// list of [x, y] offsets from the top left; the width is in w.
+fn number_pixels(n, px, out) {
+    let digits = str.split(conv.to_str(n), "")
+    let pts = []
+    for k in 0..len(digits) {
+        let bits = str.split(glyph(conv.to_int(digits[k])), "")
+        for r in 0..5 {
+            for c in 0..3 {
+                if bits[r * 3 + c] == "1" {
+                    for dy in 0..px {
+                        for dx in 0..px {
+                            pts.push([k * 4 * px + c * px + dx, r * px + dy])
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.w = len(digits) * 4 * px - px
+    out.h = 5 * px
+    return pts
+}
+
+// --- the scene --------------------------------------------------------------
+
+// The sky, the stars and the town: drawn once, never touched by the light.
+fn backdrop(w, h, rng) {
+    let bg = canvas(w, h)
+    let top = rgb(2, 3, 14)
+    let low = rgb(28, 12, 40)
+    for y in 0..bg.h {
+        let c = lerp(top, low, y, bg.h)
+        for x in 0..w {
+            set(bg, x, y, c)
+        }
+    }
+    let stars = []
+    for i in 0..(w * bg.h / 40) {
+        let x = rand(rng, w)
+        let y = rand(rng, bg.h * 2 / 3)
+        let b = 40 + rand(rng, 120)
+        add(bg, x, y, rgb(b, b, b + 20))
+        stars.push(y * w + x)
+    }
+    // The town: houses of seeded height, some windows lit warm.
+    let x = 0
+    while x < w {
+        let hw = 4 + rand(rng, 7)
+        let hh = 4 + rand(rng, bg.h / 5)
+        let roof = rgb(6, 5, 10)
+        for dx in 0..hw {
+            for dy in 0..hh {
+                set(bg, x + dx, bg.h - 1 - dy, roof)
+            }
+        }
+        let wy = bg.h - hh + 2
+        while wy < bg.h - 2 {
+            let wx = x + 1
+            while wx < x + hw - 1 {
+                if rand(rng, 3) == 0 {
+                    set(bg, wx, wy, rgb(150 + rand(rng, 60), 100 + rand(rng, 40), 30))
+                }
+                wx = wx + 2
+            }
+            wy = wy + 3
+        }
+        x = x + hw + rand(rng, 2)
+    }
+    return {"bg": bg, "stars": stars}
+}
+
+fn palette(i) {
+    let p = [rgb(255, 90, 60), rgb(255, 200, 60), rgb(90, 220, 255), rgb(150, 255, 120), rgb(255, 110, 220), rgb(200, 160, 255), rgb(255, 255, 230)]
+    return p[i % len(p)]
+}
+
+// The integer square root: the largest r with r*r <= n.
+fn isqrt(n) {
+    if n < 2 {
+        return n
+    }
+    let r = n
+    let y = (r + 1) / 2
+    while y < r {
+        r = y
+        y = (r + n / r) / 2
+    }
+    return r
+}
+
+// Particles hold position and velocity in 1/256 pixel.
+fn particle(x, y, vx, vy, life, color, kind) {
+    return {"x": x, "y": y, "vx": vx, "vy": vy, "life": life, "max": life, "c": color, "kind": kind, "tx": 0, "ty": 0}
+}
+
+fn launch(show) {
+    let w = show.w
+    let x = (w / 6 + rand(show.rng, w * 2 / 3)) * 256
+    // Rising at v against gravity g, a rocket stops after v*v/(2g): choose the
+    // height (45% to 85% of the sky) and take v from it.
+    let rise = show.h * 256 * (45 + rand(show.rng, 40)) / 100
+    let vy = 0 - isqrt(2 * 10 * rise)
+    let vx = rand(show.rng, 160) - 80
+    let p = particle(x, (show.h - 1) * 256, vx, vy, 120, rgb(255, 220, 160), "rocket")
+    p.tx = rand(show.rng, 7)
+    show.parts.push(p)
+}
+
+// A burst: speeds chosen inside a disc (or a ring) by rejection, no trig.
+fn burst(show, x, y, color_ix) {
+    let n = 40 + rand(show.rng, 40)
+    let ring = rand(show.rng, 3) == 0
+    let r = show.h * 256 / 30 + rand(show.rng, show.h * 256 / 60)
+    let c = palette(color_ix)
+    let c2 = palette(color_ix + 1 + rand(show.rng, 3))
+    let made = 0
+    while made < n {
+        let vx = rand(show.rng, 2 * r + 1) - r
+        let vy = rand(show.rng, 2 * r + 1) - r
+        let d = vx * vx + vy * vy
+        let ok = d <= r * r
+        if ring {
+            ok = ok and d * 100 >= r * r * 70
+        }
+        if ok {
+            let col = c
+            if made % 3 == 0 {
+                col = c2
+            }
+            show.born.push(particle(x, y, vx, vy, 26 + rand(show.rng, 16), col, "spark"))
+            made = made + 1
+        }
+    }
+}
+
+// The year in sparks: each pixel of the number gets a spark that flies there
+// from the middle of the sky, holds, then falls.
+fn write_year(show) {
+    let size = {"w": 0, "h": 0}
+    let px = show.w / 24
+    if px < 1 {
+        px = 1
+    }
+    let pts = number_pixels(show.year, px, size)
+    let ox = (show.w - size.w) / 2
+    let oy = show.h / 5
+    for i in 0..len(pts) {
+        let p = particle(show.w * 128, show.h * 128, 0, 0, 1000, palette(1 + (pts[i][0] / (4 * px)) * 2), "year")
+        p.tx = (ox + pts[i][0]) * 256
+        p.ty = (oy + pts[i][1]) * 256
+        p.life = 300 + rand(show.rng, 40)
+        p.max = p.life
+        show.parts.push(p)
+    }
+}
+
+fn step_particles(show) {
+    let keep = []
+    show.born = []
+    for i in 0..len(show.parts) {
+        let p = show.parts[i]
+        p.life = p.life - 1
+        if p.kind == "rocket" {
+            p.vy = p.vy + 10
+            p.x = p.x + p.vx
+            p.y = p.y + p.vy
+            if p.vy >= 0 - 40 or p.life <= 0 {
+                burst(show, p.x, p.y, p.tx)
+                show.bursts = show.bursts + 1
+            } else {
+                keep.push(p)
+            }
+        } else if p.kind == "year" {
+            let age = p.max - p.life
+            if age < 40 {
+                p.x = p.x + (p.tx - p.x) / 6
+                p.y = p.y + (p.ty - p.y) / 6
+            } else if age < 160 {
+                p.x = p.tx
+                p.y = p.ty
+            } else {
+                p.vy = p.vy + 3
+                p.y = p.y + p.vy
+                p.x = p.x + (rand(show.rng, 5) - 2) * 8
+            }
+            if p.life > 0 {
+                keep.push(p)
+            }
+        } else {
+            p.vy = p.vy + 7
+            p.vx = p.vx * 60 / 64
+            p.vy = p.vy * 60 / 64
+            p.x = p.x + p.vx
+            p.y = p.y + p.vy
+            if p.life > 0 {
+                keep.push(p)
+            }
+        }
+    }
+    for i in 0..len(show.born) {
+        keep.push(show.born[i])
+    }
+    show.parts = keep
+}
+
+fn draw_particles(show) {
+    for i in 0..len(show.parts) {
+        let p = show.parts[i]
+        let x = p.x / 256
+        let y = p.y / 256
+        if p.kind == "rocket" {
+            add(show.light, x, y, p.c)
+        } else if p.kind == "year" {
+            let c = p.c
+            let age = p.max - p.life
+            if age >= 40 and age < 160 and rand(show.rng, 6) == 0 {
+                c = rgb(255, 255, 255)
+            }
+            if p.life < 60 {
+                c = scale(c, p.life, 60)
+            }
+            lighten(show.light, x, y, c)
+        } else {
+            add(show.light, x, y, scale(p.c, p.life, p.max))
+        }
+    }
+}
+
+// --- the countdown ------------------------------------------------------------
+
+fn draw_count(show, n, t, fps) {
+    let size = {"w": 0, "h": 0}
+    let px = show.w / 16
+    if px < 1 {
+        px = 1
+    }
+    let pts = number_pixels(n, px, size)
+    let ox = (show.w - size.w) / 2
+    let oy = (show.h - size.h) / 3
+    // Bright at the start of the second, dimmer toward its end.
+    let c = lerp(rgb(255, 235, 190), rgb(150, 105, 80), t, fps)
+    for i in 0..len(pts) {
+        lighten(show.light, ox + pts[i][0], oy + pts[i][1], c)
+    }
+}
+
+// The frame: the backdrop, the light on top, and a few stars twinkling.
+fn compose(show) {
+    let bg = show.bg
+    let out = show.frame
+    for i in 0..len(bg.px) {
+        let l = show.light.px[i]
+        if l == 0 {
+            out.px[i] = bg.px[i]
+        } else {
+            out.px[i] = mix_add(bg.px[i], l)
+        }
+    }
+    for k in 0..3 {
+        let s = show.stars[rand(show.rng, len(show.stars))]
+        out.px[s] = mix_add(out.px[s], rgb(90, 90, 90))
+    }
+}
+
+fn fade_light(show) {
+    let px = show.light.px
+    for i in 0..len(px) {
+        let c = px[i]
+        if c != 0 {
+            px[i] = scale(c, 3, 5)
+        }
+    }
+}
+
+// --- options ----------------------------------------------------------------
+
+fn options() {
+    let o = {"seed": 2027, "year": 2027, "fps": 20, "w": 96, "h": 56, "headless": false, "until": -1}
+    let a = sys.args()
+    let i = 0
+    while i < len(a) {
+        let k = a[i]
+        if k == "--headless" {
+            o.headless = true
+        } else if i + 1 < len(a) {
+            let v = a[i + 1]
+            if k == "--seed" {
+                o.seed = conv.to_int(v)
+            } else if k == "--year" {
+                o.year = conv.to_int(v)
+            } else if k == "--until" {
+                o.until = conv.to_int(v)
+            } else if k == "--fps" {
+                o.fps = conv.to_int(v)
+            } else if k == "--size" {
+                let wh = str.split(v, "x")
+                o.w = conv.to_int(wh[0])
+                o.h = conv.to_int(wh[1])
+            } else {
+                io.eprint("midnight: unknown option " + k)
+                sys.exit(2)
+            }
+            i = i + 1
+        } else {
+            io.eprint("midnight: unknown option " + k)
+            sys.exit(2)
+        }
+        i = i + 1
+    }
+    return o
+}
+
+// --- the show -----------------------------------------------------------------
+
+fn main() {
+    let o = options()
+    let rng = {"s": o.seed % 2147483648}
+    let scene = backdrop(o.w, o.h, rng)
+    let bg = scene.bg
+    let show = {"w": bg.w, "h": bg.h, "rng": rng, "bg": bg, "stars": scene.stars, "light": canvas(bg.w, bg.h), "frame": canvas(bg.w, bg.h), "parts": [], "born": [], "year": o.year, "bursts": 0}
+    // The show runs in 20 ticks a second whatever --fps is, so the same seed
+    // draws the same frames at any speed.
+    let tps = 20
+    let count_ticks = 10 * tps
+    let total = count_ticks + 16 * tps
+    if o.until >= 0 and o.until < total {
+        total = o.until
+    }
+    let shown = canvas(bg.w, bg.h)
+    let wait_ms = 0
+    if o.fps > 0 {
+        wait_ms = 1000 / o.fps
+    }
+    if not o.headless {
+        io.write(conv.chr(27) + "[?1049h" + conv.chr(27) + "[?25l" + conv.chr(27) + "[2J")
+    }
+    let first = true
+    let deadline = 0
+    for tick in 0..total {
+        fade_light(show)
+        if tick < count_ticks {
+            draw_count(show, 10 - tick / tps, tick % tps, tps)
+            if tick > 6 * tps and rand(rng, 25) == 0 {
+                launch(show)
+            }
+        } else {
+            let t = tick - count_ticks
+            if t == 0 {
+                write_year(show)
+                for k in 0..4 {
+                    launch(show)
+                }
+            }
+            if t < 13 * tps and rand(rng, 6) == 0 {
+                launch(show)
+            }
+        }
+        step_particles(show)
+        draw_particles(show)
+        compose(show)
+        if o.headless {
+            if tick % tps == tps - 1 {
+                print("t=" + conv.to_str(tick + 1) + " sparks=" + conv.to_str(len(show.parts)) + " digest=" + conv.to_str(digest(show.frame)))
+            }
+        } else {
+            if first {
+                io.write(render(show.frame))
+                first = false
+            } else {
+                io.write(render_diff(shown, show.frame))
+            }
+            let src = show.frame.px
+            let dst = shown.px
+            for i in 0..len(src) {
+                dst[i] = src[i]
+            }
+            // Pace to a deadline, so drawing time is not added to the wait.
+            // The clock only paces; nothing drawn depends on it.
+            if wait_ms > 0 {
+                if deadline == 0 {
+                    deadline = time.now_ms()
+                }
+                deadline = deadline + wait_ms
+                let left = deadline - time.now_ms()
+                if left > 0 {
+                    time.sleep(left)
+                }
+            }
+        }
+    }
+    if not o.headless {
+        io.write(conv.chr(27) + "[0m" + conv.chr(27) + "[?25h" + conv.chr(27) + "[?1049l")
+    }
+    print("summary: seed=" + conv.to_str(o.seed) + " year=" + conv.to_str(o.year) + " size=" + conv.to_str(bg.w) + "x" + conv.to_str(bg.h) + " ticks=" + conv.to_str(total) + " bursts=" + conv.to_str(show.bursts) + " digest=" + conv.to_str(digest(show.frame)))
+}

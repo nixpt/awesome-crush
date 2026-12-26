@@ -1,0 +1,275 @@
+// canvas — a 24-bit colour picture in a terminal, two pixels to a cell.
+//
+// Each terminal cell shows the upper half block "▀": its foreground colour is
+// the top pixel and its background colour the bottom one. A canvas of
+// W x H pixels fills W columns and H/2 rows.
+//
+//   let cv = canvas(80, 48)
+//   set(cv, 10, 10, rgb(255, 200, 40))
+//   add(cv, 11, 10, rgb(60, 20, 0))     // light adds, each channel stops at 255
+//   fade(cv, 7, 8)                      // every pixel to 7/8 of itself
+//   io.write(render(cv))                // the whole picture
+//   io.write(render_diff(prev, cv))     // only the cells that changed
+//
+// Zero capabilities: every function returns a value, and the caller writes it.
+// Integers only, so a picture is the same on every machine and every backend.
+
+fn esc() {
+    return conv.chr(27)
+}
+
+// --- colours ---------------------------------------------------------------
+
+fn clamp8(v) {
+    if v < 0 {
+        return 0
+    }
+    if v > 255 {
+        return 255
+    }
+    return v
+}
+
+// math.max answers a float; colours stay integers.
+fn imax(a, b) {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+// One colour as one integer, 0xRRGGBB. Channels outside 0..255 are clamped.
+pub fn rgb(r, g, b) {
+    return clamp8(r) * 65536 + clamp8(g) * 256 + clamp8(b)
+}
+
+pub fn red(c) {
+    return c / 65536
+}
+
+pub fn green(c) {
+    return (c / 256) % 256
+}
+
+pub fn blue(c) {
+    return c % 256
+}
+
+// a + b, channel by channel, each stopping at 255.
+pub fn mix_add(a, b) {
+    return rgb(red(a) + red(b), green(a) + green(b), blue(a) + blue(b))
+}
+
+// c scaled by num/den (0 <= num <= den), rounding down.
+pub fn scale(c, num, den) {
+    return rgb(red(c) * num / den, green(c) * num / den, blue(c) * num / den)
+}
+
+// The colour between a (t = 0) and b (t = den).
+pub fn lerp(a, b, t, den) {
+    let r = red(a) + (red(b) - red(a)) * t / den
+    let g = green(a) + (green(b) - green(a)) * t / den
+    let bl = blue(a) + (blue(b) - blue(a)) * t / den
+    return rgb(r, g, bl)
+}
+
+// --- the canvas ------------------------------------------------------------
+
+// A w x h canvas, all black. h is rounded up to an even number of pixels.
+pub fn canvas(w, h) {
+    let hh = h + h % 2
+    let px = []
+    for i in 0..(w * hh) {
+        px.push(0)
+    }
+    return {"w": w, "h": hh, "px": px}
+}
+
+pub fn copy(cv) {
+    let px = []
+    for i in 0..len(cv.px) {
+        px.push(cv.px[i])
+    }
+    return {"w": cv.w, "h": cv.h, "px": px}
+}
+
+pub fn inside(cv, x, y) {
+    return x >= 0 and y >= 0 and x < cv.w and y < cv.h
+}
+
+// The pixel at (x, y); 0 (black) outside the canvas.
+pub fn get(cv, x, y) {
+    if not inside(cv, x, y) {
+        return 0
+    }
+    return cv.px[y * cv.w + x]
+}
+
+// Set one pixel. Writes outside the canvas are ignored, never an error.
+pub fn set(cv, x, y, c) {
+    if inside(cv, x, y) {
+        cv.px[y * cv.w + x] = c
+    }
+    return cv
+}
+
+// Add light to one pixel; each channel stops at 255.
+pub fn add(cv, x, y, c) {
+    if inside(cv, x, y) {
+        let i = y * cv.w + x
+        cv.px[i] = mix_add(cv.px[i], c)
+    }
+    return cv
+}
+
+// Light a pixel to at least c, channel by channel (the brighter of the two):
+// a steady light drawn every frame over a fading canvas holds its colour
+// instead of adding up to white.
+pub fn lighten(cv, x, y, c) {
+    if inside(cv, x, y) {
+        let i = y * cv.w + x
+        let o = cv.px[i]
+        if o != c {
+            cv.px[i] = rgb(imax(red(o), red(c)), imax(green(o), green(c)), imax(blue(o), blue(c)))
+        }
+    }
+    return cv
+}
+
+// Every pixel to num/den of itself: the trail behind a moving light.
+pub fn fade(cv, num, den) {
+    for i in 0..len(cv.px) {
+        let c = cv.px[i]
+        if c != 0 {
+            cv.px[i] = scale(c, num, den)
+        }
+    }
+    return cv
+}
+
+// Every pixel to c.
+pub fn clear(cv, c) {
+    for i in 0..len(cv.px) {
+        cv.px[i] = c
+    }
+    return cv
+}
+
+// A filled rectangle, clipped at the edges.
+pub fn fill(cv, x, y, w, h, c) {
+    for dy in 0..h {
+        for dx in 0..w {
+            set(cv, x + dx, y + dy, c)
+        }
+    }
+    return cv
+}
+
+// --- rendering -------------------------------------------------------------
+
+fn sgr_pair(top, bottom) {
+    return esc() + "[38;2;" + conv.to_str(red(top)) + ";" + conv.to_str(green(top)) + ";" + conv.to_str(blue(top)) + ";48;2;" + conv.to_str(red(bottom)) + ";" + conv.to_str(green(bottom)) + ";" + conv.to_str(blue(bottom)) + "m"
+}
+
+fn move(row, col) {
+    return esc() + "[" + conv.to_str(row) + ";" + conv.to_str(col) + "H"
+}
+
+pub fn rows(cv) {
+    return cv.h / 2
+}
+
+// The whole picture: every row from the top left, then a reset.
+pub fn render(cv) {
+    let out = ""
+    let last_top = -1
+    let last_bottom = -1
+    for row in 0..rows(cv) {
+        // A cursor move per row, not a newline: right in raw mode too.
+        out = out + move(row + 1, 1)
+        for x in 0..cv.w {
+            let top = cv.px[(row * 2) * cv.w + x]
+            let bottom = cv.px[(row * 2 + 1) * cv.w + x]
+            if top != last_top or bottom != last_bottom {
+                out = out + sgr_pair(top, bottom)
+                last_top = top
+                last_bottom = bottom
+            }
+            out = out + "▀"
+        }
+    }
+    return out + esc() + "[0m"
+}
+
+// The escapes that turn a terminal showing `prev` into one showing `next`:
+// only changed cells are sent, a cursor move only where the run of changed
+// cells breaks, a colour change only when the colours change. If the sizes
+// differ it falls back to render(next).
+pub fn render_diff(prev, next) {
+    if prev.w != next.w or prev.h != next.h {
+        return render(next)
+    }
+    let out = ""
+    let last_top = -1
+    let last_bottom = -1
+    for row in 0..rows(next) {
+        let cursor = -1
+        for x in 0..next.w {
+            let it = (row * 2) * next.w + x
+            let ib = it + next.w
+            let top = next.px[it]
+            let bottom = next.px[ib]
+            if top != prev.px[it] or bottom != prev.px[ib] {
+                if cursor != x {
+                    out = out + move(row + 1, x + 1)
+                }
+                if top != last_top or bottom != last_bottom {
+                    out = out + sgr_pair(top, bottom)
+                    last_top = top
+                    last_bottom = bottom
+                }
+                out = out + "▀"
+                cursor = x + 1
+            }
+        }
+    }
+    if out != "" {
+        out = out + esc() + "[0m"
+    }
+    return out
+}
+
+// A short text form for tests and pipes: one character per cell, by how
+// bright its brighter half is. " .:-=+*#%@" from dark to light.
+pub fn render_plain(cv) {
+    let ramp = str.split(" .:-=+*#%@", "")
+    let out = ""
+    for row in 0..rows(cv) {
+        for x in 0..cv.w {
+            let a = luma(cv.px[(row * 2) * cv.w + x])
+            let b = luma(cv.px[(row * 2 + 1) * cv.w + x])
+            let m = a
+            if b > m {
+                m = b
+            }
+            out = out + ramp[m * 10 / 256]
+        }
+        out = out + "\n"
+    }
+    return out
+}
+
+// Brightness 0..255 (Rec. 601 weights, integer).
+pub fn luma(c) {
+    return (red(c) * 299 + green(c) * 587 + blue(c) * 114) / 1000
+}
+
+// A digest of the pixels, for tests: the same picture always gives the same
+// number (a polynomial hash modulo the prime 4294967291; it never overflows).
+pub fn digest(cv) {
+    let h = cv.w * 65536 + cv.h
+    for i in 0..len(cv.px) {
+        h = (h * 1000003 + cv.px[i] + 1) % 4294967291
+    }
+    return h
+}
