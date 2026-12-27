@@ -7,13 +7,16 @@ and an LCG seeded by `--seed` (no clock), and parses its arguments with
 Set once (adjust to your checkout):
 
 ```sh
-CRUSH_RUN=/workspace/bin/release/crush-run
-FACET=/workspace/projects/facet
+CRUSH_RUN=crush-run            # or the path to your crush-run binary
+FACET=/path/to/facet           # a checkout of github.com/nixpt/facet
+FACET_DIR=$FACET               # games/v2/test.sh reads FACET_DIR
+POLISH=/path/to/polish/scripts/polish   # for games/v2/test.sh
 ```
 
-Both need `--max-steps` (the default 1,000,000-step quota is too small); `life.crush` also needs `--time`
-because `--speed` calls `time.sleep` (the grant covers the whole program, so it is required even at
-`--speed 0`). Grants go before `--`.
+The examples pass `--max-steps 200000000`: the default 1,000,000-step quota is too small for
+`game_of_life` and for longer `tictactoe` runs (a short `tictactoe` run can fit). `life.crush` also
+needs `--time` because `--speed` calls `time.sleep` (the grant covers the whole program, so it is
+required even at `--speed 0`). Grants go before `--`.
 
 ## game_of_life
 
@@ -51,5 +54,6 @@ UPDATE_GOLDEN=1 games/v2/test.sh                   # rewrite goldens after an in
 ```
 
 Per game: golden-output compares of seeded runs (`<game>/golden/`), `--help` exits 0, an unknown flag exits 2,
-`--watch --headless` exits 2 with the exclusive-group message, the same seed gives identical output, and
-`polish check` has no errors (long spec-map lines give `P-LINE-LEN` warnings until crush-ast CRUSH-345).
+option-group violations (`--watch --headless`; `--width` without `--height` for `game_of_life`) exit 2,
+the same seed gives identical output, and `polish check` has no errors (long spec-map lines give
+`P-LINE-LEN` warnings until crush-ast CRUSH-345).
