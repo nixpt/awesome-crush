@@ -39,6 +39,14 @@ state through recursion-as-arguments rather than mutable arrays (a real language
 a stylistic choice — see below); the RPS tournament instead threads scalar scores through
 sequential match calls over `while` loops.
 
+## A game in a window
+
+[`games/night-runner/`](games/night-runner/README.md) is a side-scroller in a real window: run the
+rooftops of a sleeping town at night, hold Space to jump higher, catch the lanterns. The world is a
+zero-capability module (same seed, same keys: the same run and the same digest), the page is a pure
+projection of it, and the window, drawn by noonoo through `crush-gui`, only reports keys and shows
+the page. A pilot proves every roof can be reached on many seeds. Written by maya (Claude).
+
 ## Beyond the games
 
 Not every entry is a game. Two entries host *other languages* on top of Crush — the first

@@ -1,0 +1,284 @@
+// night.crush — the world of Night Runner: rooftops, a runner, lanterns.
+//
+// No capability at all: a seed and one input a tick (is jump held?) decide
+// everything, so the same seed and the same inputs give the same run and the
+// same digest. The window (night_runner.crush) only draws what is here and
+// reports keys; nothing it does reaches back except through `step`.
+//
+// Units: pixels for positions along the roofs, 1/16 pixel for the runner's
+// height and speed in the air. Integers only.
+
+// --- sizes ---------------------------------------------------------------
+
+pub fn field_w() { return 760 }
+pub fn field_h() { return 440 }
+pub fn runner_x() { return 140 }
+pub fn runner_w() { return 22 }
+pub fn runner_h() { return 34 }
+pub fn sub() { return 16 }
+
+fn jump_speed() { return 192 }    // 12 px a tick, upwards
+fn gravity_held() { return 8 }    // while jump is held and still rising
+fn gravity() { return 16 }
+fn fall_max() { return 320 }
+fn grace() { return 5 }           // ticks a jump is remembered, and coyote time
+
+fn imin(a, b) {
+    if a < b { return a }
+    return b
+}
+
+fn imax(a, b) {
+    if a > b { return a }
+    return b
+}
+
+// --- a seeded LCG (glibc constants, 31 bits, high bits used) ---------------
+
+fn next_state(s) {
+    return (s * 1103515245 + 12345) % 2147483648
+}
+
+fn rand(rng, n) {
+    rng.s = next_state(rng.s)
+    return (rng.s / 65536) % n
+}
+
+// --- the world -----------------------------------------------------------
+
+// Speed in pixels a tick: 6 at the start, one more every 450 ticks, at most 12.
+pub fn speed_at(tick) {
+    return imin(6 + tick / 450, 12)
+}
+
+// Add roofs (and the lanterns over their gaps) until they reach `upto`.
+// A roof is [x0, x1, top, look]; `look` seeds its lit windows. Gaps grow with
+// the speed but stay well inside one held jump (about 41 ticks in the air),
+// and roofs grow too, so a short hop still lands on the next one.
+fn build(g, upto) {
+    while g.roofs[len(g.roofs) - 1][1] < upto {
+        let last = g.roofs[len(g.roofs) - 1]
+        let v = speed_at(g.tick)
+        let gap = v * 6 + 20 + rand(g.rng, v * 14)
+        // Even the shortest hop flies about 24 ticks, so a roof must be longer
+        // than that at this speed for anyone to land on it.
+        let width = v * 20 + 40 + rand(g.rng, 240)
+        let top = last[2] + rand(g.rng, 121) - 60
+        top = imax(250, imin(390, top))
+        let x0 = last[1] + gap
+        g.roofs.push([x0, x0 + width, top, rand(g.rng, 1000000)])
+        if rand(g.rng, 3) != 0 {
+            let lift = 70 + rand(g.rng, 50)
+            g.lanterns.push([x0 - gap / 2, imin(top, last[2]) - lift, 0])
+        }
+    }
+}
+
+pub fn new_game(seed) {
+    let g = {"seed": seed, "rng": {"s": seed % 2147483648}, "tick": 0, "dist": 0, "speed": speed_at(0), "roofs": [], "lanterns": [], "y": 0, "vy": 0, "ground": true, "coyote": 0, "buffer": 0, "was_held": false, "alive": true, "cause": "", "taken": 0, "jumps": 0}
+    // The first roof is long, so the run starts on solid ground.
+    g.roofs.push([-40, 900, 330, rand(g.rng, 1000000)])
+    g.y = 330 * sub()
+    build(g, field_w() + 400)
+    return g
+}
+
+pub fn score(g) {
+    return g.dist / 10 + 50 * g.taken
+}
+
+// The roof whose span covers world x from a to b, or [] if there is none
+// (an empty list rather than null, which crush-run 0.13 cannot compare).
+fn roof_under(g, a, b) {
+    for r in g.roofs {
+        if r[0] < b and r[1] > a {
+            return r
+        }
+    }
+    return []
+}
+
+// One tick. `held` is whether jump is held down this tick.
+pub fn step(g, held) {
+    if not g.alive {
+        return g
+    }
+    let s = sub()
+    // A press is remembered for a few ticks, and a runner who has just run
+    // off an edge can still jump for a few: both forgive a late or early key.
+    if held and not g.was_held {
+        g.buffer = grace()
+    } else if g.buffer > 0 {
+        g.buffer = g.buffer - 1
+    }
+    g.was_held = held
+    if g.ground {
+        g.coyote = grace()
+    } else if g.coyote > 0 {
+        g.coyote = g.coyote - 1
+    }
+    if g.buffer > 0 and g.coyote > 0 {
+        g.vy = 0 - jump_speed()
+        g.ground = false
+        g.coyote = 0
+        g.buffer = 0
+        g.jumps = g.jumps + 1
+    }
+    // Holding jump while rising halves gravity: a long press jumps higher.
+    if held and g.vy < 0 {
+        g.vy = g.vy + gravity_held()
+    } else {
+        g.vy = g.vy + gravity()
+    }
+    g.vy = imin(g.vy, fall_max())
+    let old_y = g.y
+    g.y = g.y + g.vy
+
+    g.tick = g.tick + 1
+    g.speed = speed_at(g.tick)
+    g.dist = g.dist + g.speed
+    build(g, g.dist + field_w() + 400)
+
+    let a = g.dist + runner_x()
+    let b = a + runner_w()
+    let was_ground = g.ground
+    g.ground = false
+    let r = roof_under(g, a, b)
+    if len(r) > 0 {
+        let top = r[2] * s
+        if g.vy >= 0 and old_y <= top and g.y >= top {
+            g.y = top
+            g.vy = 0
+            g.ground = true
+        } else if g.y > top {
+            // Feet below the roof's top: the runner hit its side. Running
+            // into it, or with the head still above the top, that is the
+            // edge; with the whole body below, it had fallen into the gap.
+            g.alive = false
+            if was_ground or g.y / s - runner_h() < r[2] {
+                g.cause = "wall"
+            } else {
+                g.cause = "fell"
+            }
+        }
+    }
+    if g.alive and g.y > (field_h() + runner_h()) * s {
+        g.alive = false
+        g.cause = "fell"
+    }
+
+    // Lanterns: taken when the runner's box touches one.
+    let head = g.y / s - runner_h()
+    let feet = g.y / s
+    for l in g.lanterns {
+        if l[2] == 0 and l[0] + 8 > a and l[0] - 8 < b and l[1] + 8 > head and l[1] - 8 < feet {
+            l[2] = 1
+            g.taken = g.taken + 1
+        }
+    }
+
+    // Forget what has scrolled past.
+    // (Arrays have no remove: keep the rest in a new one.)
+    if len(g.roofs) > 1 and g.roofs[0][1] < g.dist - 60 {
+        g.roofs = drop_first(g.roofs)
+    }
+    if len(g.lanterns) > 0 and g.lanterns[0][0] < g.dist - 60 {
+        g.lanterns = drop_first(g.lanterns)
+    }
+    return g
+}
+
+fn drop_first(xs) {
+    let rest = []
+    for i in 1..len(xs) {
+        rest.push(xs[i])
+    }
+    return rest
+}
+
+// --- a digest of everything that matters ---------------------------------
+
+fn mix(h, v) {
+    let x = v
+    if x < 0 {
+        x = 0 - x * 2 + 1
+    } else {
+        x = x * 2
+    }
+    return (h * 31 + x) % 4294967291
+}
+
+pub fn digest(g) {
+    let h = 17
+    h = mix(h, g.tick)
+    h = mix(h, g.dist)
+    h = mix(h, g.y)
+    h = mix(h, g.vy)
+    h = mix(h, g.taken)
+    h = mix(h, g.jumps)
+    if g.alive { h = mix(h, 1) } else { h = mix(h, 2) }
+    for r in g.roofs {
+        h = mix(h, r[0])
+        h = mix(h, r[1])
+        h = mix(h, r[2])
+        h = mix(h, r[3])
+    }
+    for l in g.lanterns {
+        h = mix(h, l[0])
+        h = mix(h, l[1])
+        h = mix(h, l[2])
+    }
+    return h
+}
+
+// --- a simple pilot, for tests and the attract screen ----------------------
+
+// It jumps when the roof under it is about to end, then holds jump only while
+// letting go now would land short of the next roof. It reads only what is on
+// screen and plays through `step` like a person.
+pub fn new_pilot() {
+    return {"flying": false}
+}
+
+fn next_roof(g, x) {
+    for r in g.roofs {
+        if r[0] > x {
+            return r
+        }
+    }
+    return []
+}
+
+// Where the runner's front comes down to height `top` if jump is let go now.
+fn lands_at(g, front, top) {
+    let y = g.y
+    let vy = g.vy
+    let x = front
+    let t = 0
+    while t < 200 and not (vy >= 0 and y >= top * sub()) {
+        vy = imin(vy + gravity(), fall_max())
+        y = y + vy
+        x = x + g.speed
+        t = t + 1
+    }
+    return x
+}
+
+pub fn pilot(p, g) {
+    let a = g.dist + runner_x()
+    let front = a + runner_w()
+    if p.flying {
+        let n = next_roof(g, a)
+        if g.ground or len(n) == 0 or g.vy >= 0 {
+            p.flying = false
+            return false
+        }
+        return lands_at(g, front, n[2]) < n[0] + 24
+    }
+    let r = roof_under(g, a, front)
+    if g.ground and len(r) > 0 and r[1] - front < g.speed * 2 {
+        p.flying = true
+        return true
+    }
+    return false
+}

@@ -1,0 +1,116 @@
+// Night Runner — run the rooftops of a sleeping town at night.
+//
+//   crush-gui run games/night-runner/night_runner.crush --ui --time --backend noonoo -- --seed 2027
+//
+// Space (or the up arrow) jumps; hold it to jump higher. Lanterns are 50
+// points each. Escape quits. While the title is up, the pilot plays behind it.
+//
+// The window is only a view: keys become one input a tick (is jump held?),
+// night.crush steps the world, night_view.crush turns it into a page. The
+// clock only paces the ticks (hence --time); nothing in the world reads it.
+// Needs a crush-gui with the noonoo backend (key up events) and imports.
+
+import night { new_game, step, score, new_pilot, pilot }
+import night_view { page }
+
+fn tick_ms() { return 33 }
+
+fn imax(a, b) {
+    if a > b { return a }
+    return b
+}
+
+// A new run, with the key that started it already counted as held, so that
+// press is not also the run's first jump.
+fn fresh(seed, held) {
+    let g = new_game(seed)
+    g.was_held = held
+    return g
+}
+
+fn options() {
+    let o = {"seed": 2027}
+    let a = sys.args()
+    let i = 0
+    while i < len(a) {
+        if a[i] == "--seed" and i + 1 < len(a) {
+            o.seed = conv.to_int(a[i + 1])
+            i = i + 2
+        } else {
+            io.eprint("night_runner: unknown option " + a[i])
+            sys.exit(2)
+        }
+    }
+    return o
+}
+
+fn is_jump(key) {
+    return key == " " or key == "ArrowUp"
+}
+
+let o = options()
+let run = 0
+let g = new_game(o.seed)
+let p = new_pilot()
+let mode = "title"
+let best = 0
+let held = false
+let pressed = false
+let wait = 0
+
+ui.title("Night Runner")
+ui.render(page(g, mode, best))
+
+let deadline = time.now_ms() + tick_ms()
+let running = true
+while running {
+    // Wait for a key until the next tick is due; null means it is due.
+    let ev = ui.next_event(imax(deadline - time.now_ms(), 0))
+    if ev != null {
+        if ev.kind == "close" { running = false }
+        if ev.kind == "key" {
+            if ev.key == "Escape" { running = false }
+            if is_jump(ev.key) {
+                held = true
+                pressed = true
+            }
+        }
+        if ev.kind == "keyup" and is_jump(ev.key) { held = false }
+    } else {
+        // A tick.
+        deadline = deadline + tick_ms()
+        if mode == "title" {
+            step(g, pilot(p, g))
+            if not g.alive {
+                g = new_game(g.seed + 1)
+                p = new_pilot()
+            }
+            if pressed {
+                g = fresh(o.seed, held)
+                mode = "run"
+            }
+        } else if mode == "run" {
+            step(g, held)
+            if not g.alive {
+                best = imax(best, score(g))
+                mode = "over"
+                wait = 20
+            }
+        } else if mode == "over" {
+            if wait > 0 {
+                wait = wait - 1
+            } else if pressed {
+                run = run + 1
+                g = fresh(o.seed + run, held)
+                mode = "run"
+            }
+        }
+        pressed = false
+        ui.render(page(g, mode, best))
+        // Fallen far behind (the window was busy): don't try to catch up.
+        if time.now_ms() - deadline > 10 * tick_ms() {
+            deadline = time.now_ms() + tick_ms()
+        }
+    }
+}
+print("best " + best)

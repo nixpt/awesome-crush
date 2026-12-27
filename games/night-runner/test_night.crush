@@ -1,0 +1,154 @@
+// Tests for night.crush and night_view.crush. One "ok <name>" line per passing
+// check; the last line is "night: N passed, M failed", and a failure exits 1.
+//
+//   crush-run run --max-steps unlimited -L games/night-runner games/night-runner/test_night.crush
+
+import night { new_game, step, digest, score, new_pilot, pilot, speed_at, sub, runner_x, runner_h }
+import night_view { page }
+
+fn check(t, name, cond) {
+    if cond {
+        print("ok " + name)
+        t.pass = t.pass + 1
+    } else {
+        print("FAIL " + name)
+        t.fail = t.fail + 1
+    }
+}
+
+// Run `ticks` ticks with the pilot; returns the game.
+fn piloted(seed, ticks) {
+    let g = new_game(seed)
+    let p = new_pilot()
+    while g.tick < ticks and g.alive {
+        step(g, pilot(p, g))
+    }
+    return g
+}
+
+// A game on one flat roof from -40 to 4000 at height 330: room to jump.
+fn flat() {
+    let g = new_game(1)
+    g.roofs = [[-40, 4000, 330, 1]]
+    g.lanterns = []
+    return g
+}
+
+// Hold jump for `hold` ticks from the ground, then let go; the highest point
+// reached, in pixels above the roof.
+fn peak(hold) {
+    let g = flat()
+    let top = g.y
+    let best = g.y
+    for i in 0..80 {
+        step(g, i < hold)
+        if g.y < best { best = g.y }
+    }
+    return (top - best) / sub()
+}
+
+fn contains(hay, needle) {
+    return len(str.split(hay, needle)) > 1
+}
+
+let t = {"pass": 0, "fail": 0}
+
+// --- the same seed and inputs give the same run ---
+let a = piloted(2027, 2000)
+let b = piloted(2027, 2000)
+let c = piloted(2028, 2000)
+check(t, "same seed, same digest", digest(a) == digest(b) and a.tick == 2000)
+check(t, "another seed, another digest", digest(a) != digest(c))
+
+// --- every roof can be reached: the pilot runs 6000 ticks on many seeds ---
+let survived = 0
+for s in 1..9 {
+    let g = piloted(s * 101, 6000)
+    if g.alive { survived = survived + 1 } else { print("  seed " + s * 101 + " fell at tick " + g.tick + " (" + g.cause + ")") }
+}
+check(t, "the pilot runs 6000 ticks on 8 seeds", survived == 8)
+check(t, "speed climbs from 6 to 12", speed_at(0) == 6 and speed_at(450) == 7 and speed_at(100000) == 12)
+
+// --- no input: off the first roof and down ---
+let idle = new_game(2027)
+while idle.alive and idle.tick < 1000 { step(idle, false) }
+check(t, "never jumping falls off the first roof", not idle.alive and idle.cause == "fell" and idle.tick < 200)
+check(t, "a fallen runner stays put", digest(step(idle, true)) == digest(idle))
+
+// --- jumping ---
+let tap = peak(1)
+let held = peak(40)
+check(t, "a tap jumps (" + tap + " px)", tap > 50 and tap < 90)
+check(t, "holding jumps higher (" + held + " px)", held > tap + 50)
+let g = flat()
+step(g, true)
+for i in 0..60 { step(g, true) }
+check(t, "holding does not jump again on landing", g.jumps == 1 and g.ground)
+
+// A press a few ticks before landing is remembered.
+let g = flat()
+step(g, true)
+let n = 0
+while not g.ground and n < 100 {
+    step(g, false)
+    n = n + 1
+    // About to land: press now, two ticks early.
+    if g.vy > 0 and g.y + g.vy * 2 >= 330 * sub() and g.y + g.vy < 330 * sub() {
+        step(g, true)
+        n = n + 1
+    }
+}
+for i in 0..3 { step(g, false) }
+check(t, "a press just before landing still jumps", g.jumps == 2)
+
+// A press just after running off an edge still jumps (coyote time).
+let g = new_game(1)
+g.roofs = [[-40, runner_x() + 30, 330, 1], [runner_x() + 140, 4000, 330, 2]]
+g.lanterns = []
+let off = 0
+while off < 200 and g.ground { step(g, false); off = off + 1 }
+step(g, false)
+step(g, true)
+check(t, "a press just after the edge still jumps", g.jumps == 1)
+
+// ...but not long after: in the air there is nothing to jump from.
+let g = new_game(1)
+g.roofs = [[-40, runner_x() + 30, 330, 1], [runner_x() + 400, 4000, 330, 2]]
+g.lanterns = []
+while g.tick < 200 and g.ground { step(g, false) }
+for i in 0..8 { step(g, false) }
+step(g, true)
+check(t, "a press well after the edge does not jump", g.jumps == 0)
+
+// --- dying ---
+let g = new_game(1)
+g.roofs = [[-40, runner_x() + 100, 380, 1], [runner_x() + 100, 4000, 250, 2]]
+g.lanterns = []
+g.y = 380 * sub()
+while g.alive and g.tick < 100 { step(g, false) }
+check(t, "running into a taller roof hits its edge", not g.alive and g.cause == "wall")
+
+// --- lanterns ---
+let g = flat()
+g.lanterns = [[g.dist + runner_x() + 60, 330 - 20, 0]]
+for i in 0..40 { step(g, false) }
+check(t, "a lantern in the way is taken once", g.taken == 1 and score(g) == g.dist / 10 + 50)
+
+// --- the view only reads ---
+let g = piloted(2027, 300)
+let before = digest(g)
+let html = page(g, "run", 0)
+check(t, "drawing changes nothing", digest(g) == before)
+check(t, "the page has the field, the runner and the score", contains(html, "id=\"field\"") and contains(html, "id=\"runner\"") and contains(html, "id=\"score\""))
+let top = g.y / sub() - runner_h()
+check(t, "the runner is drawn where the world has it", contains(html, "id=\"runner\" style=\"position: absolute; left: " + runner_x() + "px; top: " + top + "px;"))
+check(t, "same game, same page", page(g, "run", 0) == html)
+check(t, "the title banner shows on the title only", contains(page(g, "title", 0), "id=\"title\"") and not contains(html, "id=\"title\""))
+let dead = new_game(2027)
+while dead.alive { step(dead, false) }
+check(t, "the end banner says how", contains(page(dead, "over", 7), "You fell between the roofs.") and contains(page(dead, "over", 7), "Best 7."))
+
+print("night: " + t.pass + " passed, " + t.fail + " failed")
+if t.fail > 0 {
+    sys.exit(1)
+}
