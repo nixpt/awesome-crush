@@ -1,0 +1,140 @@
+// night_view.crush — what Night Runner looks like: the world as one HTML page.
+//
+// A projection only. `page` reads a game from night.crush and returns markup;
+// it changes nothing and needs no capability. The stars and the far skyline
+// come from the game's seed through their own generator, so drawing never
+// touches the world's.
+
+import night { field_w, field_h, runner_x, runner_w, runner_h, sub, score }
+
+fn next_state(s) {
+    return (s * 1103515245 + 12345) % 2147483648
+}
+
+fn rand(rng, n) {
+    rng.s = next_state(rng.s)
+    return (rng.s / 65536) % n
+}
+
+fn px(v) {
+    return "" + v + "px"
+}
+
+fn boxed(id, left, top, w, h, style) {
+    let tag = "<div"
+    if id != "" {
+        tag = tag + " id=\"" + id + "\""
+    }
+    return tag + " style=\"position: absolute; left: " + px(left) + "; top: " + px(top) + "; width: " + px(w) + "; height: " + px(h) + "; " + style + "\"></div>"
+}
+
+// Stars and the moon: fixed for a seed.
+fn sky(seed) {
+    let rng = {"s": (seed * 7 + 3) % 2147483648}
+    let html = ""
+    for i in 0..48 {
+        let x = rand(rng, field_w())
+        let y = rand(rng, 230)
+        let size = 1 + rand(rng, 2)
+        let shade = "#8f9bc4"
+        if rand(rng, 4) == 0 { shade = "#e9ecff" }
+        html = html + boxed("", x, y, size, size, "background: " + shade)
+    }
+    html = html + boxed("moon", 610, 46, 54, 54, "background: #f3eccb; border-radius: 27px")
+    html = html + boxed("", 628, 40, 50, 50, "background: #0b1026; border-radius: 25px")
+    return html
+}
+
+// The far town: a tile of dark blocks 1200 px wide that scrolls at a quarter
+// of the runner's speed.
+fn skyline(seed, dist) {
+    let tile = 1200
+    let shift = (dist / 4) % tile
+    let rng = {"s": (seed * 13 + 5) % 2147483648}
+    let html = ""
+    let x = 0
+    while x < tile {
+        let w = 50 + rand(rng, 70)
+        let h = 60 + rand(rng, 110)
+        for k in 0..2 {
+            let left = x + k * tile - shift
+            if left < field_w() and left + w > 0 {
+                html = html + boxed("", left, field_h() - h, w - 4, h, "background: #141a33")
+            }
+        }
+        x = x + w
+    }
+    return html
+}
+
+// One roof: the block, a lighter ledge, and lit windows from its own seed.
+fn roof(r, dist) {
+    let left = r[0] - dist
+    let w = r[1] - r[0]
+    let top = r[2]
+    let html = boxed("", left, top, w, field_h() - top, "background: #1d2240")
+    html = html + boxed("", left, top, w, 4, "background: #39426e")
+    let rng = {"s": r[3]}
+    let count = w / 70
+    for i in 0..count {
+        if rand(rng, 3) != 0 {
+            let wx = left + 14 + i * 70 + rand(rng, 30)
+            let wy = top + 22 + rand(rng, 4) * 30
+            if wy + 14 < field_h() {
+                html = html + boxed("", wx, wy, 10, 14, "background: #f6c76a")
+            }
+        }
+    }
+    return html
+}
+
+fn runner(g) {
+    let top = g.y / sub() - runner_h()
+    let html = boxed("runner", runner_x(), top, runner_w(), runner_h(), "background: #e8e4f4; border-radius: 6px")
+    // A scarf that trails behind, higher while rising.
+    let lift = 0
+    if g.vy < 0 { lift = 0 - 4 }
+    html = html + boxed("", runner_x() - 12, top + 8 + lift, 14, 5, "background: #e0525e; border-radius: 2px")
+    return html
+}
+
+fn banner(id, title, line) {
+    let html = "<div id=\"" + id + "\" style=\"position: absolute; left: 140px; top: 120px; width: 480px; padding: 24px; background: #0b1026; border: 2px solid #39426e; border-radius: 10px; color: #e8e4f4; text-align: center\">"
+    html = html + "<h1 style=\"margin: 0 0 12px 0; font-size: 34px; color: #f6c76a\">" + title + "</h1>"
+    html = html + "<p style=\"margin: 0; font-size: 18px\">" + line + "</p></div>"
+    return html
+}
+
+// The whole page. `mode` is "title", "run" or "over"; `best` is the best score.
+pub fn page(g, mode, best) {
+    let W = field_w()
+    let H = field_h()
+    let html = "<div id=\"field\" style=\"position: relative; overflow: hidden; width: " + px(W) + "; height: " + px(H) + "; background: #0b1026\">"
+    html = html + sky(g.seed)
+    html = html + skyline(g.seed, g.dist)
+    for r in g.roofs {
+        if r[0] - g.dist < W and r[1] - g.dist > 0 {
+            html = html + roof(r, g.dist)
+        }
+    }
+    for l in g.lanterns {
+        let x = l[0] - g.dist
+        if l[2] == 0 and x > -12 and x < W {
+            html = html + boxed("", x - 6, l[1] - 6, 12, 12, "background: #ffb347; border-radius: 6px")
+        }
+    }
+    if g.y / sub() - runner_h() < H {
+        html = html + runner(g)
+    }
+    if mode == "title" {
+        html = html + banner("title", "Night Runner", "Space to jump: hold it to jump higher.<br>Run the roofs, catch the lanterns.<br><br>Press Space to start. Escape quits.")
+    }
+    if mode == "over" {
+        let why = "You fell between the roofs."
+        if g.cause == "wall" { why = "You hit the edge of a roof." }
+        html = html + banner("over", "Score " + score(g), why + "<br>Best " + best + ".<br><br>Space runs again. Escape quits.")
+    }
+    html = html + "</div>"
+    html = html + "<p id=\"score\" style=\"margin: 8px 0 0 0; color: #8f9bc4\">Score " + score(g) + " · lanterns " + g.taken + " · best " + best + "</p>"
+    return html
+}

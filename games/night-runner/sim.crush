@@ -1,0 +1,75 @@
+// sim.crush — Night Runner without a window, for tests and for checking a run.
+//
+//   crush-run run -L games/night-runner games/night-runner/sim.crush -- --seed 7 --pilot
+//
+// Options (after the program path):
+//   --seed N      the roofs and lanterns (default 2027)
+//   --ticks N     stop after N ticks, or sooner if the runner falls (default 3000)
+//   --pilot       the built-in pilot plays
+//   --keys S      jump is held on the ticks where S has an "x"; S repeats
+//   --every N     print a digest line every N ticks (default 100)
+//   --debug       add the runner's height and speed to each line, and list
+//                 the roofs at the end
+//
+// Prints "tick T dist D score S digest H" lines, then one "end ..." line.
+
+import night { new_game, step, digest, score, new_pilot, pilot }
+
+fn options() {
+    let o = {"seed": 2027, "ticks": 3000, "pilot": false, "keys": "", "every": 100, "debug": false}
+    let a = sys.args()
+    let i = 0
+    while i < len(a) {
+        let k = a[i]
+        if k == "--pilot" {
+            o.pilot = true
+            i = i + 1
+        } else if k == "--debug" {
+            o.debug = true
+            i = i + 1
+        } else if i + 1 < len(a) and (k == "--seed" or k == "--ticks" or k == "--every") {
+            let v = conv.to_int(a[i + 1])
+            if k == "--seed" { o.seed = v }
+            if k == "--ticks" { o.ticks = v }
+            if k == "--every" { o.every = v }
+            i = i + 2
+        } else if i + 1 < len(a) and k == "--keys" {
+            o.keys = a[i + 1]
+            i = i + 2
+        } else {
+            io.eprint("sim: unknown option " + k)
+            sys.exit(2)
+        }
+    }
+    return o
+}
+
+fn line(head, g, o) {
+    let t = head + " " + g.tick + " dist " + g.dist + " score " + score(g) + " digest " + digest(g)
+    if o.debug { t = t + " y " + g.y / 16 + " vy " + g.vy + " ground " + g.ground + " buf " + g.buffer + " coy " + g.coyote }
+    return t
+}
+
+let o = options()
+let g = new_game(o.seed)
+let p = new_pilot()
+let keys = str.split(o.keys, "")
+while g.tick < o.ticks and g.alive {
+    let held = false
+    if o.pilot {
+        held = pilot(p, g)
+    } else if len(o.keys) > 0 {
+        held = o.keys[g.tick % len(o.keys)] == "x"
+    }
+    step(g, held)
+    if g.tick % o.every == 0 {
+        print(line("tick", g, o))
+    }
+}
+let how = "ran"
+if not g.alive { how = g.cause }
+print(line("end " + how + " at", g, o) + " lanterns " + g.taken + " jumps " + g.jumps)
+if o.debug {
+    print("y " + g.y / 16 + " vy " + g.vy + " speed " + g.speed + " runner x " + (g.dist + 140))
+    for r in g.roofs { print("roof " + r[0] + ".." + r[1] + " top " + r[2]) }
+}
