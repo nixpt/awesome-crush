@@ -1,0 +1,503 @@
+// Solar Sling — pure, zero-capability Crush game engine.
+//
+// Unlike MuseRunner (which only runs a single RNG helper in Crush and keeps the
+// game loop, physics, collision, and scoring in Rust), Solar Sling keeps its
+// entire deterministic simulation in Crush:
+//   - LCG PRNG & integer milli-unit trigonometry (Bhaskara I, exact across
+//     CVM1 / FastVM / JIT / AOT / WASM / Android)
+//   - Procedural star sector generator (normal, binary, crumble, prism, eclipse)
+//   - Orbital stepping, tangent velocity release, gravity-well capture detection
+//   - Star shard collection, eclipse arc hazard timing, crumble countdown
+//   - Scoring, combo multiplier, and sector progression
+//   - Self-playing deterministic autopilot in main() for headless verification
+//
+// Fixed-point convention:
+//   angles: degrees in [0, 359] (stored * 10 = decidegrees in [0, 3599] for
+//           silky-smooth stepping without floats)
+//   trig:   milli-units in [-1000, 1000]
+//   coords: world units * 10 (tenths of a pixel)
+
+@module {
+    purpose: "Pure zero-capability orbital slingshot arcade game engine (Solar Sling)"
+    exports: [
+        lcg_next,
+        sin_milli,
+        cos_milli,
+        isqrt,
+        spawn_sector,
+        launch_vx,
+        launch_vy,
+        score_latch,
+        main
+    ]
+}
+
+@decision "integer-milli-units" {
+    chose: "integer decidegrees and milli-unit Bhaskara I trigonometry"
+    over: ["floating-point math.sin/math.cos"]
+    because: "keeps gameplay physics 100% deterministic across every Crush backend and avoids needing floating-point parity between hosts"
+}
+
+// --- PRNG -------------------------------------------------------------------
+
+fn mod_pos(a, m) {
+    let r = a % m;
+    if r < 0 {
+        return r + m;
+    }
+    return r;
+}
+
+fn lcg_next(state) {
+    // Park-Miller MINSTD LCG: max product 2147483646 * 48271 = 1.036e14,
+    // exact in both signed 64-bit integers and IEEE-754 float64 (2^53).
+    let s = mod_pos(state, 2147483647);
+    if s == 0 {
+        s = 1;
+    }
+    let next = (s * 48271) % 2147483647;
+    if next < 0 {
+        return next + 2147483647;
+    }
+    return next;
+}
+
+fn rng_range(state, n) {
+    if n <= 0 {
+        return 0;
+    }
+    return mod_pos(state / 16, n);
+}
+
+// --- Integer Math & Trigonometry --------------------------------------------
+
+fn abs_i(x) {
+    if x < 0 {
+        return 0 - x;
+    }
+    return x;
+}
+
+fn clamp_i(v, lo, hi) {
+    if v < lo { return lo; }
+    if v > hi { return hi; }
+    return v;
+}
+
+fn isqrt(n) {
+    if n <= 0 { return 0; }
+    let x = n;
+    let y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    return x;
+}
+
+// Bhaskara I sine approximation for d in [0, 180]:
+//   sin(d) ≈ 4 * d * (180 - d) / (40500 - d * (180 - d))
+// Scaled by 1000 => milli-units in [0, 1000], max error < 0.002.
+fn sin_deg_milli(deg) {
+    let d = mod_pos(deg, 360);
+    let sign = 1;
+    if d > 180 {
+        d = d - 180;
+        sign = 0 - 1;
+    }
+    let prod = d * (180 - d);
+    let num = 4000 * prod;
+    let den = 40500 - prod;
+    if den <= 0 {
+        return 0;
+    }
+    return sign * (num / den);
+}
+
+// Smooth sine using decidegrees [0, 3599] with linear interpolation.
+fn sin_milli(ddeg) {
+    let dd = mod_pos(ddeg, 3600);
+    let d0 = dd / 10;
+    let frac = dd % 10;
+    let s0 = sin_deg_milli(d0);
+    let s1 = sin_deg_milli(d0 + 1);
+    return s0 + ((s1 - s0) * frac) / 10;
+}
+
+fn cos_milli(ddeg) {
+    return sin_milli(ddeg + 900);
+}
+
+// --- Sector / Star Generator ------------------------------------------------
+// Returns a deterministic array encoding the next star body:
+//   [next_rng, x, y, body_r, orbit_r, capture_r, omega_ddeg, dir, kind,
+//    crumble_ticks, eclipse_span_deg, eclipse_offset_deg, shard_dx, shard_dy]
+//
+// Kinds:
+//   0 = normal teal/ivory star
+//   1 = binary reverse-spin coral star (sector >= 2)
+//   2 = crumbling sandstone asteroid (sector >= 3, breaks after orbit limit)
+//   3 = prism golden bonus star (double latch + shard points)
+//   4 = eclipse hazard ring (sector >= 4, pulsing danger arc)
+
+fn spawn_sector(seed, sector, prev_x, prev_y) {
+    let r1 = lcg_next(seed);
+    let r2 = lcg_next(r1);
+    let r3 = lcg_next(r2);
+    let r4 = lcg_next(r3);
+    let r5 = lcg_next(r4);
+    let r6 = lcg_next(r5);
+
+    // Coordinates in world units (same scale as canvas virtual 800x360)
+    let dx = 185 + rng_range(r1, 55);
+    if sector == 1 {
+        dx = 195;
+    }
+    let dy = rng_range(r2, 130) - 65;
+    if prev_y + dy < 92 {
+        dy = 92 - prev_y;
+    }
+    if prev_y + dy > 268 {
+        dy = 268 - prev_y;
+    }
+    if sector == 1 {
+        dy = 0;
+    }
+
+    let body_r = 16 + rng_range(r3, 9);
+    let orbit_r = body_r + 28 + rng_range(r4, 12);
+    let capture_r = orbit_r + 22;
+
+    // Angular speed scales smoothly with sector (decidegrees per tick at 60Hz)
+    let omega_ddeg = 22 + clamp_i(sector * 2, 0, 26) + rng_range(r5, 8);
+    if sector == 0 {
+        omega_ddeg = 24;
+    }
+
+    // Orbit direction: alternate / randomize after sector 1
+    let dir = 1;
+    if sector >= 2 {
+        if rng_range(r5, 2) == 0 {
+            dir = 0 - 1;
+        }
+    }
+
+    // Star kind progression
+    let roll = rng_range(r6, 100);
+    let kind = 0;
+    if sector >= 4 && roll >= 76 {
+        kind = 4; // eclipse
+    } else if sector >= 3 && roll >= 54 {
+        kind = 2; // crumble
+    } else if sector >= 2 && roll >= 36 {
+        kind = 3; // prism bonus
+    } else if sector >= 2 && roll >= 18 {
+        kind = 1; // binary reverse
+        dir = 0 - 1;
+    }
+    if sector <= 1 {
+        kind = 0;
+    }
+
+    // Crumble limit (~1.35 full orbits at current omega)
+    let crumble_ticks = 0;
+    if kind == 2 {
+        crumble_ticks = (4600 / omega_ddeg) + 12;
+    }
+
+    // Eclipse hazard arc parameters
+    let eclipse_span = 0;
+    let eclipse_off = 0;
+    if kind == 4 {
+        eclipse_span = 68 + clamp_i(sector * 2, 0, 32);
+        eclipse_off = rng_range(r4, 360);
+    }
+
+    // Mid-corridor shard offset relative to midpoint (slightly offset for risk)
+    let shard_x = prev_x + (dx / 2);
+    let shard_y = prev_y + (dy / 2) + (rng_range(r3, 36) - 18);
+
+    return [
+        r6,
+        prev_x + dx,
+        prev_y + dy,
+        body_r,
+        orbit_r,
+        capture_r,
+        omega_ddeg,
+        dir,
+        kind,
+        crumble_ticks,
+        eclipse_span,
+        eclipse_off,
+        shard_x,
+        shard_y
+    ];
+}
+
+// --- Orbital Physics --------------------------------------------------------
+// Tangent launch speed (tenths of a world unit per tick).
+// Scales gently with angular speed and orbit radius so slings always feel brisk.
+fn launch_speed_x10(orbit_r, omega_ddeg) {
+    let sp = 68 + (orbit_r / 4) + (omega_ddeg / 3);
+    return clamp_i(sp, 72, 118);
+}
+
+// Tangent unit vector for angle ddeg moving in direction dir (+1 CW, -1 CCW):
+//   position = (cx + r*cos(t), cy + r*sin(t))
+//   tangent  = (-dir * sin(t), dir * cos(t))
+fn launch_vx_x10(ddeg, orbit_r, omega_ddeg, dir) {
+    let sp = launch_speed_x10(orbit_r, omega_ddeg);
+    return ((0 - dir) * sin_milli(ddeg) * sp) / 1000;
+}
+
+fn launch_vy_x10(ddeg, orbit_r, omega_ddeg, dir) {
+    let sp = launch_speed_x10(orbit_r, omega_ddeg);
+    return (dir * cos_milli(ddeg) * sp) / 1000;
+}
+
+fn probe_x_x10(cx, orbit_r, ddeg) {
+    return cx * 10 + (orbit_r * 10 * cos_milli(ddeg)) / 1000;
+}
+
+fn probe_y_x10(cy, orbit_r, ddeg) {
+    return cy * 10 + (orbit_r * 10 * sin_milli(ddeg)) / 1000;
+}
+
+// Returns true (1) if a flying probe (px10, py10) hits the star core.
+fn hit_core(px10, py10, cx, cy, body_r) {
+    let dx = (px10 / 10) - cx;
+    let dy = (py10 / 10) - cy;
+    let limit = body_r + 5;
+    if dx * dx + dy * dy <= limit * limit {
+        return 1;
+    }
+    return 0;
+}
+
+// Returns capture quality when approaching target star:
+//   0 = outside gravity well
+//   1 = outer safe latch
+//   2 = PERFECT tangential latch (flight ray grazes orbit_r ± 13)
+fn capture_quality(px10, py10, vx10, vy10, cx, cy, body_r, orbit_r, capture_r) {
+    let dx = (px10 / 10) - cx;
+    let dy = (py10 / 10) - cy;
+    let d2 = dx * dx + dy * dy;
+    let core = body_r + 5;
+    if d2 <= core * core {
+        return 0;
+    }
+    let cap2 = capture_r * capture_r;
+    if d2 > cap2 {
+        return 0;
+    }
+    // Perpendicular distance from star center to probe velocity ray
+    let v2 = vx10 * vx10 + vy10 * vy10;
+    if v2 > 0 {
+        let rx = cx * 10 - px10;
+        let ry = cy * 10 - py10;
+        let cross = rx * vy10 - ry * vx10;
+        let perp = isqrt((cross * cross) / v2) / 10;
+        if abs_i(perp - orbit_r) <= 13 {
+            return 2;
+        }
+    }
+    return 1;
+}
+
+// Check if shard was collected (distance <= 20 world units)
+fn hit_shard(px10, py10, sx, sy) {
+    let dx = (px10 / 10) - sx;
+    let dy = (py10 / 10) - sy;
+    if dx * dx + dy * dy <= 400 {
+        return 1;
+    }
+    return 0;
+}
+
+// Shortest angular difference in degrees [0, 180]
+fn ang_diff_deg(a, b) {
+    let d = mod_pos(a - b, 360);
+    if d > 180 {
+        return 360 - d;
+    }
+    return d;
+}
+
+// Returns 1 if probe at angle deg is inside the rotating eclipse danger arc.
+fn in_eclipse_arc(deg, tick, offset_deg, span_deg) {
+    if span_deg <= 0 {
+        return 0;
+    }
+    let center = mod_pos(offset_deg + (tick * 2), 360);
+    if ang_diff_deg(deg, center) <= span_deg / 2 {
+        return 1;
+    }
+    return 0;
+}
+
+// --- Scoring ----------------------------------------------------------------
+
+fn score_latch(sector, kind, quality, combo, shard_hit) {
+    let base = 100 + sector * 10;
+    if quality == 2 {
+        base = base + 75;
+    }
+    if kind == 3 {
+        base = base * 2;
+    }
+    let mult = clamp_i(combo, 1, 8);
+    let shard_bonus = 0;
+    if shard_hit == 1 {
+        shard_bonus = 60 * mult;
+    }
+    return base * mult + shard_bonus;
+}
+
+// Check if orbiting probe's tangent ray passes within target capture radius.
+// Uses closest-approach dot product along the launch ray.
+fn aim_aligned(px10, py10, vx10, vy10, tx, ty, capture_r) {
+    let rx = tx * 10 - px10;
+    let ry = ty * 10 - py10;
+    let v2 = vx10 * vx10 + vy10 * vy10;
+    if v2 <= 0 {
+        return 0;
+    }
+    let dot = rx * vx10 + ry * vy10;
+    if dot <= 0 {
+        return 0;
+    }
+    // Closest point distance squared without floating point:
+    // perp^2 = |r|^2 - dot^2 / |v|^2 (safe in signed i64: dot <= ~3e5, dot^2 <= ~1e11)
+    let r2 = rx * rx + ry * ry;
+    let perp2 = r2 - (dot * dot) / v2;
+    let thresh = (capture_r - 12) * 10;
+    if perp2 >= 0 && perp2 <= thresh * thresh {
+        return 1;
+    }
+    return 0;
+}
+
+// --- Headless self-playing verification run ---------------------------------
+
+fn main() {
+    let seed = 42077;
+    let sector = 0;
+    let score = 0;
+    let combo = 0;
+    let shards = 0;
+    let perfects = 0;
+    let launches = 0;
+    let fails = 0;
+
+    let cur_x = 120;
+    let cur_y = 180;
+    let cur_br = 20;
+    let cur_or = 50;
+    let cur_om = 26;
+    let cur_dir = 1;
+    let ddeg = 1800;
+
+    let rng = seed;
+    let target = spawn_sector(rng, 1, cur_x, cur_y);
+    print("SOLAR SLING — Crush VM headless playthrough (seed=" + conv.to_str(seed) + ")");
+
+    while sector < 10 {
+        rng = target[0];
+        let tx = target[1];
+        let ty = target[2];
+        let tbr = target[3];
+        let tor = target[4];
+        let tcr = target[5];
+        let tom = target[6];
+        let tdir = target[7];
+        let tkind = target[8];
+        let tcrumb = target[9];
+        let tspan = target[10];
+        let toff = target[11];
+        let shx = target[12];
+        let shy = target[13];
+
+        // Orbit until tangent sightline aligns with next star
+        let found = 0;
+        let step = 0;
+        let vx = 0;
+        let vy = 0;
+        let px = 0;
+        let py = 0;
+        while step < 240 && found == 0 {
+            ddeg = mod_pos(ddeg + cur_dir * cur_om, 3600);
+            px = probe_x_x10(cur_x, cur_or, ddeg);
+            py = probe_y_x10(cur_y, cur_or, ddeg);
+            vx = launch_vx_x10(ddeg, cur_or, cur_om, cur_dir);
+            vy = launch_vy_x10(ddeg, cur_or, cur_om, cur_dir);
+            if aim_aligned(px, py, vx, vy, tx, ty, tcr) == 1 {
+                found = 1;
+            }
+            step = step + 1;
+        }
+
+        if found == 0 {
+            fails = fails + 1;
+            print("sector " + conv.to_str(sector + 1) + ": aim timeout");
+            break;
+        }
+
+        launches = launches + 1;
+
+        // Fly probe until latched into target gravity well
+        let f = 0;
+        let shard_got = 0;
+        let qual = 0;
+        while f < 90 && qual == 0 {
+            px = px + vx;
+            py = py + vy;
+            if shard_got == 0 && hit_shard(px, py, shx, shy) == 1 {
+                shard_got = 1;
+            }
+            if hit_core(px, py, tx, ty, tbr) == 1 {
+                qual = 0 - 1;
+                break;
+            }
+            qual = capture_quality(px, py, vx, vy, tx, ty, tbr, tor, tcr);
+            f = f + 1;
+        }
+
+        if qual <= 0 {
+            fails = fails + 1;
+            print("sector " + conv.to_str(sector + 1) + ": missed (qual=" + conv.to_str(qual) + ")");
+            break;
+        }
+
+        sector = sector + 1;
+        if qual == 2 {
+            combo = combo + 1;
+            perfects = perfects + 1;
+        } else {
+            combo = 1;
+        }
+        if shard_got == 1 {
+            shards = shards + 1;
+        }
+        let gained = score_latch(sector, tkind, qual, combo, shard_got);
+        score = score + gained;
+
+        let tag = "latch";
+        if qual == 2 {
+            tag = "PERFECT";
+        }
+        let line = "sector " + conv.to_str(sector) + " kind=" + conv.to_str(tkind) + " pos=(" + conv.to_str(tx) + "," + conv.to_str(ty) + ") " + tag + " fly=" + conv.to_str(f) + "t shard=" + conv.to_str(shard_got) + " combo=x" + conv.to_str(combo) + " +" + conv.to_str(gained) + " score=" + conv.to_str(score) + " crumble=" + conv.to_str(tcrumb) + " ecl=" + conv.to_str(tspan) + "@" + conv.to_str(toff);
+        print(line);
+
+        cur_x = tx;
+        cur_y = ty;
+        cur_br = tbr;
+        cur_or = tor;
+        cur_om = tom;
+        cur_dir = tdir;
+        target = spawn_sector(rng, sector + 1, cur_x, cur_y);
+    }
+
+    let summary = "SUMMARY sectors=" + conv.to_str(sector) + " score=" + conv.to_str(score) + " perfects=" + conv.to_str(perfects) + " shards=" + conv.to_str(shards) + " launches=" + conv.to_str(launches) + " fails=" + conv.to_str(fails);
+    print(summary);
+}
